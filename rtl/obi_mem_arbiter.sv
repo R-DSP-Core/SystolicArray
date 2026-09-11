@@ -110,7 +110,7 @@ module obi_mem_arbiter import cv32e40x_pkg::*; (
         s_dma_if.s_rvalid.rvalid = 1'b0;
         s_dma_if.resp_payload    = '0;
 
-        unique case(state)
+        unique case(state) 
             ARB_IDLE:begin
                 unique case({s_cpu_if.s_req.req, s_dma_if.s_req.req})
                     2'b00:begin
@@ -159,7 +159,7 @@ module obi_mem_arbiter import cv32e40x_pkg::*; (
             default:begin
             end
         endcase
-
+        
     end
 
 endmodule

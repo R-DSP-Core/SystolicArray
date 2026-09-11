@@ -1,40 +1,48 @@
 typedef enum logic [2:0] {
-    DMA_MEM_IDLE,
-    DMA_READ_MEM_REQ,
-    DMA_READ_MEM_WAIT,
+    MEM_IDLE,
+    READ_MEM_ADDR,
+    READ_MEM_DATA,
 
-    DMA_WRITE_MEM_REQ,
-    DMA_WRITE_MEM_WAIT,
-    DMA_MEM_FAIL
+    WRITE_MEM_ADDR,
+    WRITE_MEM_DATA,
+    WRITE_MEM_RESP,
+
+    MEM_FAIL
 
 } mem_access_state_t;
 
 typedef enum logic [2:0]{
-    DMA_SPM_IDLE,
-    DMA_WRITE_SPM_ACTIVE,
+    SPM_IDLE,
+    WRITE_SPM_ACTIVE,
 
-    DMA_READ_SPM_REQ,
-    DMA_READ_SPM_WAIT,
+    READ_SPM_REQ,
+    READ_SPM_WAIT,
 
-    DMA_SPM_FAIL
+    SPM_FAIL
 
 } spm_access_state_t;
-
 
 // npu的DMA模块
 module dma import cv32e40x_pkg::*;
 #(
     // FIFO深度
-    parameter int unsigned DEPTH = 256
+    parameter int unsigned DEPTH = 256,
+
+    // 每个burst最多传输16拍数据
+    parameter int unsigned MAX_BEATS_PER_BURST = 16
 )
 (
     input logic clk,
     input logic rst_n,
-    // slave接口，与CPU侧地址仲裁器连接，用于接受CPU侧读写DMA MMIO寄存器的请求
-    cv32e40x_if_c_obi.slave s_c_obi_cfg_if,
+    // // slave接口，与CPU侧地址仲裁器连接，用于接受CPU侧读写DMA MMIO寄存器的请求
+    // cv32e40x_if_c_obi.slave s_c_obi_cfg_if,
+    // MMIO寄存器读写，使用AXI4-LITE协议即可
+    axi4_lite_if.slave s_axi4_lite_if,
 
     // master接口，连接主存，用于从主存读写数据
-    cv32e40x_if_c_obi.master m_c_obi_mem_if,
+    // cv32e40x_if_c_obi.master m_c_obi_mem_if,
+    // 主存接口，使用AXI4 FULL
+    axi4_full_if.master m_axi4_full_if,
 
     // master接口，连接SPM，用于从SPM读写数据
     output logic spm_req_valid,
@@ -56,109 +64,205 @@ module dma import cv32e40x_pkg::*;
 
     localparam logic [31:0] DMA_STATUS_ERROR = 32'd4;
 
+    // 32位AXI数据总线，每拍传输2^2个字节
+    localparam logic [2:0] AXI_SIZE_32BIT = 3'd2;
+
+    // 固定size
+    // 要求DMA搬运数据量必须为4的倍数
+    assign m_axi4_full_if.awsize = AXI_SIZE_32BIT;
+    assign m_axi4_full_if.arsize = AXI_SIZE_32BIT;
+
+
+    assign m_axi4_full_if.arid = '0;
+
+    // INCR
+    assign m_axi4_full_if.awburst = 2'b01;
+    assign m_axi4_full_if.arburst = 2'b01;
+    // assign m_axi4_full_if.awlen   = MAX_BEATS_PER_BURST - 1;
+
     logic [31:0] src_reg,dst_reg,len_reg,dir_reg,status_reg;
 
-    logic [31:0] dma_regdata, dma_regaddr;
+    // 写地址和写数据寄存器
+    logic [31:0] dma_wdata, dma_waddr;
 
-    // 当前地址寄存器
-    logic [31:0] current_mem_addr;
-
-    // 剩余字节数寄存器
-    logic [31:0] remain_mem_reg;
-
-    logic mem_accept;
+    // 读地址和读数据寄存器
+    logic [31:0] dma_rdata, dma_raddr;
+    
     mem_access_state_t mem_state, next_mem_state;
     spm_access_state_t spm_state, next_spm_state;
     logic [31:0] current_spm_addr;
     logic [31:0] remain_spm_reg;
-    logic fifoEmpty;
-    logic fifoFull;
+    
+    logic cfg_valid;
+    // 目前只支持4字节对齐访问，源地址和目的地址都必须是4字节对齐，寄存器长度也必须是4字节对齐且不为零
+    assign cfg_valid = src_reg[1:0] == 2'b00 && dst_reg[1:0] == 2'b00 && len_reg[1:0] == 2'b00 && len_reg != 0;
+    
+    logic aw_pending, w_pending;
+    // aw和w通道的ready不能依赖于DMA的状态。否则在DMA忙的时候CPU侧无法完成写事务，更无法收到任何形式的响应，导致软件层面的处理很麻烦
+    assign s_axi4_lite_if.awready = !aw_pending && !s_axi4_lite_if.bvalid;
+    assign s_axi4_lite_if.wready = !w_pending && !s_axi4_lite_if.bvalid;
 
-    logic cfg_accept;
-    logic cfg_write,cfg_read;
+    logic dma_idle;
+    assign dma_idle = (mem_state == MEM_IDLE) && (spm_state == SPM_IDLE);
 
-    // CPU侧写数据请求只是MMIO寄存器的读写，DMA侧可以恒ready
-    assign s_c_obi_cfg_if.s_gnt.gnt = 1'b1;
+    // 启动脉冲包含了dma idle状态的检测，这也是连接AXI接口请求和DMA实际事务的信号
+    logic start_pulse;
+    // 组合逻辑产生start_pulse，避免浪费额外周期启动DMA
+    assign start_pulse = dma_idle && aw_pending && w_pending && dma_waddr[4:0] == 5'h14 && dma_wdata[0] && cfg_valid;
 
-    // obi握手，req等价于axi接口valid，gnt等价于axi接口ready
-    assign cfg_accept =
-        s_c_obi_cfg_if.s_req.req &&
-        s_c_obi_cfg_if.s_gnt.gnt;
-
-    // 握手成功且为写请求
-    assign cfg_write =
-        cfg_accept &&
-        s_c_obi_cfg_if.req_payload.we;
-
-    // 握手成功且为读请求
-    assign cfg_read =
-        cfg_accept &&
-        !s_c_obi_cfg_if.req_payload.we;
-
-    assign dma_regdata = s_c_obi_cfg_if.req_payload.wdata;
-    assign dma_regaddr = s_c_obi_cfg_if.req_payload.addr;
-
-    // 写start寄存器，用于判定DMA启动
-    logic start_fire;
-    assign start_fire = cfg_write && dma_regdata[0] && (dma_regaddr[4:0] == 5'h14);
-
-    // MMIO寄存器读写
+    // 写地址/写数据同步信号
     always_ff @(posedge clk, negedge rst_n) begin
         if(rst_n == 1'b0) begin
+            dma_waddr <= '0;
+            dma_wdata <= '0;
+
+            aw_pending <= '0;
+            w_pending <= '0;
+
+            s_axi4_lite_if.bvalid <= '0;
+            s_axi4_lite_if.bresp <= 2'b00;
+
             src_reg <= '0;
             dst_reg <= '0;
             len_reg <= '0;
-            status_reg <= DMA_STATUS_IDLE;
             // start寄存器没有必要存在，因为start是一个事件，通过组合逻辑检测即可，不需要寄存
             // start_reg <= '0;
             dir_reg <= '0;
-
-            s_c_obi_cfg_if.s_rvalid.rvalid <= '0;
-            s_c_obi_cfg_if.resp_payload <= '0;
         end
         else begin
-            // 每次默认没有错误发生
-            s_c_obi_cfg_if.s_rvalid.rvalid <= 1'b0;
-            s_c_obi_cfg_if.resp_payload.rdata <= 32'b0;
-            s_c_obi_cfg_if.resp_payload.err <= 2'b00;
-            s_c_obi_cfg_if.resp_payload.exokay <= 1'b0;
-            if(cfg_write) begin
-                // TODO:DMA寄存器地址暂定如下
-                // status寄存器不可写
-                unique case(dma_regaddr[4:0])
-                    5'h00: src_reg <= dma_regdata;
-                    5'h04: dst_reg <= dma_regdata;
-                    5'h08: len_reg <= dma_regdata;
-                    // DMA方向寄存器，0:读主存写SPM 1.读SPM写主存
-                    5'h0c: dir_reg <= dma_regdata;
-                    5'h14:begin
 
+            // 地址通道和数据通道独立握手并寄存
+            // 地址通道
+            if(s_axi4_lite_if.awvalid && s_axi4_lite_if.awready) begin
+                dma_waddr <= s_axi4_lite_if.awaddr;
+                aw_pending <= 1'b1;
+            end
+
+            // 数据通道
+            if(s_axi4_lite_if.wvalid && s_axi4_lite_if.wready) begin
+                dma_wdata <= s_axi4_lite_if.wdata;
+                w_pending <= 1'b1;
+            end
+
+            if(s_axi4_lite_if.bvalid && s_axi4_lite_if.bready) begin
+                dma_waddr <= '0;
+                dma_wdata <= '0;
+                s_axi4_lite_if.bvalid <= '0;
+            end
+
+            if(aw_pending && w_pending) begin
+                // 同步后清零
+                aw_pending <= '0;
+                w_pending <= '0;
+                s_axi4_lite_if.bvalid <= 1'b1;
+                unique case(dma_waddr[4:0])
+                    5'h00: begin 
+                        if(dma_idle) begin
+                            src_reg <= dma_wdata;
+                            // OKAY
+                            s_axi4_lite_if.bresp <= 2'b00;
+                        end
+                        else begin
+                            // SLVERR
+                            s_axi4_lite_if.bresp <= 2'b10;
+                        end
+                    end
+                    5'h04: begin
+                        if(dma_idle) begin
+                            dst_reg <= dma_wdata;
+                            // OKAY
+                            s_axi4_lite_if.bresp <= 2'b00;
+                        end
+                        else begin
+                            // SLVERR
+                            s_axi4_lite_if.bresp <= 2'b10;
+                        end
+                    end
+                    5'h08: begin
+                        if(dma_idle) begin
+                            len_reg <= dma_wdata;
+                            // OKAY
+                            s_axi4_lite_if.bresp <= 2'b00;
+                        end
+                        else begin
+                            // SLVERR
+                            s_axi4_lite_if.bresp <= 2'b10;
+                        end
+                    end
+                    // DMA方向寄存器，0:读主存写SPM 1.读SPM写主存
+                    5'h0c: begin
+                        if(dma_idle) begin
+                            dir_reg <= dma_wdata;
+                            // OKAY
+                            s_axi4_lite_if.bresp <= 2'b00;
+                        end
+                        else begin
+                            // SLVERR
+                            s_axi4_lite_if.bresp <= 2'b10;
+                        end
+                    end
+                    5'h14:begin 
+                        if(dma_idle) begin
+                            // start寄存器写入的必须是1，同时需要检查其他寄存器是否为合法值（4字节对齐等）
+                            if(dma_wdata[0] && cfg_valid)
+                                s_axi4_lite_if.bresp <= 2'b00;
+                            else
+                                s_axi4_lite_if.bresp <= 2'b11;
+                        end
+                        else begin
+                            s_axi4_lite_if.bresp <= 2'b10;
+                        end 
                     end
                     default: begin
-                        // 未知写地址应及时报错
-                        s_c_obi_cfg_if.resp_payload.err <= 2'b11;
+                        // DECERR
+                        s_axi4_lite_if.bresp <= 2'b11;
                     end
                 endcase
-                s_c_obi_cfg_if.s_rvalid.rvalid <= 1'b1;
-
             end
-            else if(cfg_read) begin
-                s_c_obi_cfg_if.s_rvalid.rvalid <= 1'b1;
-                // 只能读状态寄存器
-                if(dma_regaddr[4:0] == 5'h10) begin
-                    s_c_obi_cfg_if.resp_payload.rdata <= status_reg;
+        end
+    end
+
+    // 当前传输的burst数
+    logic [3:0] remain_bursts;
+    assign s_axi4_lite_if.arready = s_axi4_lite_if.rvalid? 1'b0:1'b1;
+    // 读MMIO寄存器逻辑
+    always_ff @(posedge clk, negedge rst_n) begin
+        if(rst_n == 1'b0) begin
+            s_axi4_lite_if.rvalid <= '0;
+            s_axi4_lite_if.rdata <= '0;
+            s_axi4_lite_if.rresp <= 2'b00;
+
+            status_reg <= DMA_STATUS_IDLE;
+
+            dma_raddr <= '0;
+            remain_bursts <= '0;
+        end
+        else begin
+            // 地址通道和数据通道独立握手并寄存
+            // 地址通道
+            if(s_axi4_lite_if.arvalid && s_axi4_lite_if.arready) begin
+                dma_raddr <= s_axi4_lite_if.araddr;
+                // rvalid和rdata在ar握手成功后一起生效
+                s_axi4_lite_if.rvalid <= 1'b1;
+                if(s_axi4_lite_if.araddr[4:0] == 5'h10) begin
+                    s_axi4_lite_if.rdata <= status_reg;
+                    s_axi4_lite_if.rresp <= 2'b00;
                 end
                 else begin
-                    s_c_obi_cfg_if.resp_payload.err <= 2'b01;
-                    s_c_obi_cfg_if.resp_payload.rdata <= 32'b0;
+                    s_axi4_lite_if.rresp <= 2'b10;
                 end
-
             end
 
-            if (start_fire) begin
+            if(s_axi4_lite_if.rvalid && s_axi4_lite_if.rready) begin
+                // 读数据通道握手后清零
+                s_axi4_lite_if.rvalid <= 1'b0;
+            end
+
+            // 状态寄存器逻辑
+            if (start_pulse) begin
                 if ((status_reg == DMA_STATUS_BUSY) ||
-                    (mem_state != DMA_MEM_IDLE) ||
-                    (spm_state != DMA_SPM_IDLE)) begin
+                    (mem_state != MEM_IDLE) ||
+                    (spm_state != SPM_IDLE)) begin
                     status_reg <= DMA_STATUS_ERROR;
                 end
                 else if (!cfg_valid) begin
@@ -170,64 +274,48 @@ module dma import cv32e40x_pkg::*;
                 end
             end
             else if (status_reg == DMA_STATUS_BUSY) begin
-                if ((mem_state == DMA_MEM_FAIL) ||
-                    (spm_state == DMA_SPM_FAIL)) begin
+                if ((mem_state == MEM_FAIL) ||
+                    (spm_state == SPM_FAIL)) begin
                     status_reg <= DMA_STATUS_ERROR;
                 end
-                else if ((mem_state == DMA_MEM_IDLE) &&
-                        (spm_state == DMA_SPM_IDLE) &&
-                        fifoEmpty &&
-                        (remain_mem_reg == 0) &&
+                else if ((mem_state == MEM_IDLE) &&
+                        (spm_state == SPM_IDLE) &&
+                        fifo_empty &&
+                        (remain_mem_bytes == 0) &&
                         (remain_spm_reg == 0)) begin
                     status_reg <= DMA_STATUS_DONE;
                 end
             end
-
-
-
         end
     end
 
     // FIFO部分
-    logic [31:0] dmaBuffer [0:DEPTH-1];
+    logic [31:0] dma_buffer [0:DEPTH-1];
 
     // 计数器范围0-16，指针范围0-15
     localparam int unsigned PTR_WIDTH   = (DEPTH <= 1) ? 1 : $clog2(DEPTH);
     localparam int unsigned COUNT_WIDTH = $clog2(DEPTH + 1);
     localparam logic [PTR_WIDTH-1:0] PTR_LAST = PTR_WIDTH'(DEPTH - 1);
     localparam logic [COUNT_WIDTH-1:0] DEPTH_COUNT = COUNT_WIDTH'(DEPTH);
-    logic [PTR_WIDTH-1:0] wrPtr;
-    logic [PTR_WIDTH-1:0] rdPtr;
+    logic [PTR_WIDTH-1:0] wr_ptr;
+    logic [PTR_WIDTH-1:0] rd_ptr;
     logic [COUNT_WIDTH-1:0] counter;
 
-    logic enqFire;
-    logic deqFire;
+    logic enq_fire;
+    logic deq_fire;
 
-    assign fifoEmpty = (counter == '0);
-    assign fifoFull  = (counter == DEPTH_COUNT);
+    logic fifo_empty;
+    logic fifo_full;
 
-    // // SPM侧尚未实现，临时拉低不允许出队
-    // assign deqFire = 1'b0;
+    assign fifo_empty = (counter == '0);
+    assign fifo_full  = (counter == DEPTH_COUNT);
 
-    logic read_mem_fire, read_spm_fire;
-    assign read_mem_fire = (mem_state == DMA_READ_MEM_WAIT) && m_c_obi_mem_if.s_rvalid.rvalid && m_c_obi_mem_if.resp_payload.err == 2'b00;
-    assign read_spm_fire = (spm_state == DMA_READ_SPM_WAIT) && spm_rsp_valid && spm_rsp_ready;
-    // 读主存或者读SPM时，允许入队
-    assign enqFire = read_mem_fire || read_spm_fire;
+    // 入队：读主存/读SPM握手成功
+    // 出队：写主存/写SPM握手成功
+    assign enq_fire = (m_axi4_full_if.rvalid && m_axi4_full_if.rready) || (spm_rsp_valid && spm_rsp_ready);
+    assign deq_fire = (m_axi4_full_if.wvalid && m_axi4_full_if.wready) || (spm_req_valid && spm_req_ready && spm_req_we);
 
-    logic write_mem_fire, write_spm_fire;
-
-    // TODO:目前mem的写fire，实际上并不是请求握手，而是有响应
-    assign write_mem_fire = (mem_state == DMA_WRITE_MEM_WAIT) && m_c_obi_mem_if.s_rvalid.rvalid && m_c_obi_mem_if.resp_payload.err == 2'b00;
-    assign write_spm_fire = (spm_state == DMA_WRITE_SPM_ACTIVE) && spm_req_valid && spm_req_ready;
-
-    // 写主存或者写SPM时，允许出队
-    assign deqFire = write_mem_fire || write_spm_fire;
-
-    // 响应有效且未报错
-    logic mem_rsp_fire;
-    assign mem_rsp_fire = m_c_obi_mem_if.s_rvalid.rvalid && m_c_obi_mem_if.resp_payload.err != 2'b00;
-
+    logic [COUNT_WIDTH-1:0]remain_fifo_counts;
 
     function automatic logic [PTR_WIDTH-1:0] ptr_next(input logic [PTR_WIDTH-1:0] ptr);
         if (ptr == PTR_LAST) begin
@@ -236,135 +324,169 @@ module dma import cv32e40x_pkg::*;
         return ptr + 1'b1;
     endfunction
 
+    logic [7:0] beats_per_burst;
+    // 当前地址寄存器
+    logic [31:0] current_mem_addr;
+
+    // 当前地址离4KB边界的字节数
+    logic [12:0] bytes_to_4k;
+    // 剩余字节数寄存器
+    logic [31:0] remain_mem_bytes;
+    assign bytes_to_4k = 13'h1000 - {1'b0, current_mem_addr[11:0]};
     // DMA读主存中间寄存器更新逻辑
     always_ff @(posedge clk, negedge rst_n) begin
         if (rst_n == 1'b0) begin
-            wrPtr   <= '0;
-            rdPtr   <= '0;
+            wr_ptr  <= '0;
+            rd_ptr  <= '0;
             counter <= '0;
-
             current_mem_addr <= '0;
-            remain_mem_reg <= '0;
+            beats_per_burst <= '0;
+            remain_mem_bytes <= '0;
         end else begin
-            // 入队逻辑
-            // 哪个读响应有效选哪个
-            if(read_mem_fire) begin
-                dmaBuffer[wrPtr] <= m_c_obi_mem_if.resp_payload.rdata;
-                wrPtr <= ptr_next(wrPtr);
-            end
-            else if(read_spm_fire) begin
-                dmaBuffer[wrPtr] <= spm_rsp_rdata;
-                wrPtr <= ptr_next(wrPtr);
-            end
+            // // 读SPM
+            // if(spm_rsp_valid && spm_rsp_ready) begin
+            //     dma_buffer[wr_ptr] <= spm_rsp_rdata;
+            //     wr_ptr <= ptr_next(wr_ptr);
+            // end
 
-            if (deqFire) begin
-                rdPtr <= ptr_next(rdPtr);
-            end
+            // // 写SPM
+            // if(spm_req_valid && spm_req_ready && spm_req_we) begin
+
+            // end
+            unique case(spm_state)
+                WRITE_SPM_ACTIVE: begin
+                    // 写SPM请求握手成功，数据出队
+                    if(spm_req_valid && spm_req_ready && spm_req_we) begin
+                        rd_ptr <= ptr_next(rd_ptr);
+                    end
+                end
+                READ_SPM_WAIT:begin
+                    if(spm_rsp_valid && spm_rsp_ready) begin
+                        dma_buffer[wr_ptr] <= spm_rsp_rdata;
+                        wr_ptr <= ptr_next(wr_ptr);
+                    end
+                end
+            endcase
+
+            // 状态寄存器更新逻辑
             unique case(mem_state)
-                DMA_MEM_IDLE:begin
-                    // CPU拉高DMA start寄存器后，此时往访存地址寄存器中装入源地址作为初始访存地址
-                    if(start_fire) begin
-                        current_mem_addr <= dir_reg[0] ? dst_reg : src_reg;
-                        remain_mem_reg <= len_reg;
+                MEM_IDLE:begin
+                    if(start_pulse) begin
+                        // CPU拉高DMA start寄存器后，根据DMA读写方向设置当前起始地址
+                        current_mem_addr <= dir_reg[0]? dst_reg : src_reg;
+                        remain_mem_bytes <= len_reg;
                     end
                 end
-                DMA_READ_MEM_WAIT:begin
-                    if(mem_rsp_fire) begin
-                        // TODO:目前响应完成后，访存地址按4递增，实际上至少应该支持连续地址访问和stride访问两种模式
-                        current_mem_addr <= current_mem_addr + 32'd4;
-                        // 每次读取4个字节
-                        remain_mem_reg <= remain_mem_reg - 32'd4;
+                READ_MEM_DATA:begin
+                    if(m_axi4_full_if.rvalid && m_axi4_full_if.rready) begin
+                        // 每次数据通道握手成功时，剩余字节数递减
+                        remain_mem_bytes <= remain_mem_bytes - 4;
+                        current_mem_addr <= current_mem_addr + 4;
+
+                        // 读数据通道握手成功后，数据入队
+                        dma_buffer[wr_ptr] <= m_axi4_full_if.rdata;
+                        wr_ptr <= ptr_next(wr_ptr);
                     end
                 end
-                DMA_WRITE_MEM_WAIT:begin
-                    if(mem_rsp_fire) begin
-                        current_mem_addr <= current_mem_addr + 32'd4;
-                        // 每次读取4个字节
-                        remain_mem_reg <= remain_mem_reg - 32'd4;
+                WRITE_MEM_ADDR:begin
+                    if(m_axi4_full_if.awvalid && m_axi4_full_if.awready) begin
+                        beats_per_burst <= m_axi4_full_if.awlen+1 ;
                     end
+                end
+                WRITE_MEM_DATA:begin
+                    // 每次写通道握手成功，则地址递增4字节，剩余字节数减少4字节
+                    if(m_axi4_full_if.wvalid && m_axi4_full_if.wready) begin
+                        current_mem_addr <= current_mem_addr + 4;
+                        remain_mem_bytes <= remain_mem_bytes - 4;
+                        beats_per_burst <= beats_per_burst - 1;
+                        rd_ptr <= ptr_next(rd_ptr);
+                    end
+                end
+
+                MEM_FAIL:begin
+                    // 错误时清空FIFO
+                    wr_ptr  <= '0;
+                    rd_ptr  <= '0;
                 end
                 default:begin
                 end
             endcase
-
-            unique case ({enqFire, deqFire})
-                2'b10: counter <= counter + 1'b1;
-                2'b01: counter <= counter - 1'b1;
-                default: counter <= counter;
-            endcase
+            
+            if(mem_state == MEM_FAIL) begin
+                counter <= '0;
+            end
+            else begin
+                unique case ({enq_fire, deq_fire})
+                    2'b10: counter <= counter + 1'b1;
+                    2'b01: counter <= counter - 1'b1;
+                    default: counter <= counter;
+                endcase
+            end
         end
     end
-
-    // DMA访问主存
-    assign mem_accept = m_c_obi_mem_if.s_req.req && m_c_obi_mem_if.s_gnt.gnt;
 
     // DMA访问主存的状态更新时序逻辑
     always_ff @(posedge clk, negedge rst_n) begin
         if(rst_n == 1'b0)
-            mem_state <= DMA_MEM_IDLE;
+            mem_state <= MEM_IDLE;
         else
             mem_state <= next_mem_state;
     end
 
-    logic cfg_valid;
-
-    // 目前只支持4字节对齐访问，源地址和目的地址都必须是4字节对齐，寄存器长度也必须是4字节对齐且不为零
-    assign cfg_valid = src_reg[1:0] == 2'b00 && dst_reg[1:0] == 2'b00 && len_reg[1:0] == 2'b00 && len_reg != 0;
     // DMA访问主存的状态转移逻辑
     always_comb begin
         next_mem_state = mem_state;
-        unique case(mem_state)
-            DMA_MEM_IDLE: begin
-                // 不能直接用start_reg来作为状态转移的条件，否则会浪费一个时钟周期
-                if(start_fire) begin
-                    if(cfg_valid)
-                        next_mem_state = dir_reg[0] ? DMA_WRITE_MEM_REQ : DMA_READ_MEM_REQ;
+        unique case(mem_state) 
+            MEM_IDLE: begin
+                // 尽量不要用start_reg来作为状态转移的条件，否则会浪费一个时钟周期
+                if(start_pulse)
+                    next_mem_state = dir_reg[0] ? WRITE_MEM_ADDR : READ_MEM_ADDR;
+            end
+            READ_MEM_ADDR: begin
+                // 读地址通道，每个burst仅握手一次
+                // 读地址和读数据，通道间有依赖关系，用状态机的先后顺序表示
+                if(remain_mem_bytes == 0) 
+                    next_mem_state = MEM_IDLE;
+                else if(m_axi4_full_if.arvalid && m_axi4_full_if.arready)
+                    next_mem_state = READ_MEM_DATA;
+            end
+            READ_MEM_DATA: begin
+                // 收到last信号，当前burst结束
+                if(m_axi4_full_if.rvalid && m_axi4_full_if.rready) begin
+                    // 若所有burst发送完毕，则跳转到IDLE状态，否则跳到ADDR状态重新进行下一次地址握手
+                    if(m_axi4_full_if.rresp != 2'b00)
+                        next_mem_state = MEM_FAIL;
+                    else if(m_axi4_full_if.rlast) 
+                        next_mem_state = READ_MEM_ADDR;
+                end
+            end
+
+            // 这里强制规定先写地址握手，再写数据握手
+            WRITE_MEM_ADDR: begin
+                if(m_axi4_full_if.awvalid && m_axi4_full_if.awready)
+                    next_mem_state = WRITE_MEM_DATA;
+            end
+
+            WRITE_MEM_DATA: begin
+                // burst内最后一个beat握手成功则等待响应
+                if(m_axi4_full_if.wvalid && m_axi4_full_if.wready && m_axi4_full_if.wlast)
+                    next_mem_state = WRITE_MEM_RESP;
+            end
+
+            WRITE_MEM_RESP:begin
+                 if(m_axi4_full_if.bvalid && m_axi4_full_if.bready) begin
+                    if(m_axi4_full_if.bresp != 2'b00)
+                        next_mem_state = MEM_FAIL;
+                    else if(remain_mem_bytes == 0) 
+                        next_mem_state = MEM_IDLE;
                     else
-                        next_mem_state = DMA_MEM_FAIL;
+                        next_mem_state = WRITE_MEM_ADDR;
                 end
             end
-            DMA_READ_MEM_REQ:begin
-                // 处理握手
-                if(mem_accept)
-                    next_mem_state = DMA_READ_MEM_WAIT;
-            end
-            DMA_READ_MEM_WAIT: begin
-                // 当响应有效时，判断响应是否正确，否则等待响应生效
-                if(m_c_obi_mem_if.s_rvalid.rvalid) begin
-                    if(m_c_obi_mem_if.resp_payload.err == 2'b00)
-                        next_mem_state = DMA_MEM_FAIL;
-                    else begin
-                        if(remain_mem_reg == 32'd4)
-                        // 响应生效且正确时，应当检查地址生成器给出的访存地址，如果访存地址达到目的地址边界，才能跳转下一状态
-                            next_mem_state = DMA_MEM_IDLE;
-                        else
-                            next_mem_state = DMA_READ_MEM_REQ;
-                    end
-                end
-            end
-            DMA_MEM_FAIL:begin
+
+            MEM_FAIL: begin
                 // TODO:暂时没想好失败怎么处理，暂定直接跳转回初始状态
-                next_mem_state = DMA_MEM_IDLE;
-            end
-
-            DMA_WRITE_MEM_REQ:begin
-                if(mem_accept)
-                    next_mem_state = DMA_WRITE_MEM_WAIT;
-            end
-
-            DMA_WRITE_MEM_WAIT:begin
-                if(m_c_obi_mem_if.s_rvalid.rvalid) begin
-                    if(m_c_obi_mem_if.resp_payload.err == 2'b00)
-                        next_mem_state = DMA_MEM_FAIL;
-                    else begin
-                        // 下个周期为0
-                        if(remain_mem_reg == 32'd4)
-                        // 响应生效且正确时，应当检查地址生成器给出的访存地址，如果访存地址达到目的地址边界，才能跳转下一状态
-                            next_mem_state = DMA_MEM_IDLE;
-                        else
-                            next_mem_state = DMA_WRITE_MEM_REQ;
-                    end
-                end
+                next_mem_state = MEM_IDLE;
             end
 
             default: begin
@@ -375,28 +497,66 @@ module dma import cv32e40x_pkg::*;
 
     // 握手信号，通过组合逻辑输出
     always_comb begin
-        m_c_obi_mem_if.s_req.req = 1'b0;
-        m_c_obi_mem_if.req_payload = '0;
+        // m_c_obi_mem_if.s_req.req = 1'b0;
+        // m_c_obi_mem_if.req_payload = '0;
+        m_axi4_full_if.arvalid = '0;
+        m_axi4_full_if.araddr = '0;
+        m_axi4_full_if.arlen = '0;
+        m_axi4_full_if.rready = '0;
 
+        m_axi4_full_if.awid = '0;
+        m_axi4_full_if.awaddr = '0;
+        m_axi4_full_if.awlen = '0;
+        m_axi4_full_if.awvalid = '0;
+        m_axi4_full_if.wdata = '0;
+        m_axi4_full_if.wstrb = '0;
+        m_axi4_full_if.wlast = '0;
+        m_axi4_full_if.wvalid = '0;
+        m_axi4_full_if.bready = '0;
         unique case(mem_state)
-            DMA_READ_MEM_REQ:begin
-                // FIFO未满的情况下，发起请求
-                if(!fifoFull && remain_mem_reg != 0) begin
-                    m_c_obi_mem_if.s_req.req = 1'b1;
-                    m_c_obi_mem_if.req_payload.addr = current_mem_addr;
-                    m_c_obi_mem_if.req_payload.be   = 4'b1111;
+            READ_MEM_ADDR:begin
+                m_axi4_full_if.araddr = current_mem_addr;
+                
+                if(remain_mem_bytes != 0) begin
+                    m_axi4_full_if.arvalid = 1'b1;
+                    m_axi4_full_if.arlen = (remain_mem_bytes >> 2) > MAX_BEATS_PER_BURST? MAX_BEATS_PER_BURST - 1: (remain_mem_bytes >> 2) - 1;
                 end
             end
 
-            DMA_WRITE_MEM_REQ:begin
-                // TODO：确定判断形式
-                if(!fifoEmpty && remain_mem_reg != 0) begin
-                    m_c_obi_mem_if.s_req.req = 1'b1;
-                    m_c_obi_mem_if.req_payload.we = 1'b1;
-                    m_c_obi_mem_if.req_payload.addr = current_mem_addr;
-                    m_c_obi_mem_if.req_payload.wdata = dmaBuffer[rdPtr];
-                    m_c_obi_mem_if.req_payload.be   = 4'b1111;
-                end
+            READ_MEM_DATA:begin
+                // rready的拉高才需要进行相关状态的检查，比如FIFO空间是否足够等，这样才满足AXI握手的语义
+                // 理论上，只要fifo未满，就可以接收数据
+                m_axi4_full_if.rready = ~fifo_full;
+            end
+
+            WRITE_MEM_ADDR:begin
+                // 写地址和写数据通道同时使能
+                m_axi4_full_if.awvalid = 1;
+                m_axi4_full_if.awaddr = current_mem_addr;
+                
+                // awlen选择逻辑：单次burst不跨越4KB地址边界、不超过剩余字节数、不超过最大字节数
+                unique case({(remain_mem_bytes >> 2) > MAX_BEATS_PER_BURST, (bytes_to_4k >> 2) > MAX_BEATS_PER_BURST})
+                    2'b00: m_axi4_full_if.awlen = (remain_mem_bytes > bytes_to_4k)? (bytes_to_4k >> 2) - 1 :(remain_mem_bytes >> 2) - 1;
+                    2'b01: m_axi4_full_if.awlen = (remain_mem_bytes >> 2) - 1;
+                    2'b10: m_axi4_full_if.awlen = (bytes_to_4k >> 2) - 1;
+                    2'b11: m_axi4_full_if.awlen = MAX_BEATS_PER_BURST - 1;
+                endcase
+            end
+
+            WRITE_MEM_DATA:begin
+
+                m_axi4_full_if.wlast = (beats_per_burst == 1)? 1:0;
+
+                m_axi4_full_if.wstrb = 4'b1111;
+                // 强制wvalid在awvalid之后
+                // TODO：一定要搞清楚写通道aw_mem_pending_q和w_mem_pending_q的真实含义
+                // m_axi4_full_if.wvalid = aw_mem_pending_q && !w_mem_pending_q && !fifo_empty;
+                m_axi4_full_if.wvalid = !fifo_empty;
+                m_axi4_full_if.wdata = dma_buffer[rd_ptr];
+            end
+
+            WRITE_MEM_RESP:begin
+                m_axi4_full_if.bready = 1'b1;
             end
             default: begin
             end
@@ -406,8 +566,8 @@ module dma import cv32e40x_pkg::*;
     // DMA写SPM的状态机
     always_ff @(posedge clk, negedge rst_n) begin
         if(rst_n == 1'b0)
-            spm_state <= DMA_SPM_IDLE;
-        else
+            spm_state <= SPM_IDLE;
+        else 
             spm_state <= next_spm_state;
     end
 
@@ -419,36 +579,33 @@ module dma import cv32e40x_pkg::*;
     always_comb begin
         next_spm_state = spm_state;
         unique case(spm_state)
-            DMA_SPM_IDLE:begin
+            SPM_IDLE:begin
                 // 同读主存一样，只有start寄存器拉高且目的地址对齐才开启SPM写
-                if(start_fire) begin
-                    if(cfg_valid)
-                        next_spm_state = dir_reg[0] ? DMA_READ_SPM_REQ : DMA_WRITE_SPM_ACTIVE;
-                    else
-                        next_spm_state = DMA_SPM_FAIL;
+                if(start_pulse) begin
+                    next_spm_state = dir_reg[0] ? READ_SPM_REQ : WRITE_SPM_ACTIVE;
                 end
             end
-            DMA_WRITE_SPM_ACTIVE:begin
+            WRITE_SPM_ACTIVE:begin
                 // 握手成功后回到初始IDLE状态
                 // 这里检查条件为剩余字节数等于4，这是因为该状态下仍然发起了一次SPM请求和寄存器递减的操作
                 if(spm_accept && remain_spm_reg == 32'd4) begin
-                    next_spm_state = DMA_SPM_IDLE;
+                    next_spm_state = SPM_IDLE;
                 end
             end
-            DMA_READ_SPM_REQ:begin
+            READ_SPM_REQ:begin
                 if(spm_accept)
-                    next_spm_state = DMA_READ_SPM_WAIT;
+                    next_spm_state = READ_SPM_WAIT;
 
             end
-            DMA_READ_SPM_WAIT:begin
+            READ_SPM_WAIT:begin
                 if(spm_rsp_valid && spm_rsp_ready) begin
                     // 响应生效且正确时，应当检查地址生成器给出的访存地址，如果访存地址达到目的地址边界，才能跳转下一状态
-                    next_spm_state = remain_spm_reg == 0 ? DMA_SPM_IDLE : DMA_READ_SPM_REQ;
+                    next_spm_state = remain_spm_reg == 0 ? SPM_IDLE : READ_SPM_REQ;
                 end
             end
-            DMA_SPM_FAIL:begin
+            SPM_FAIL:begin
                 // TODO:暂时没想好失败怎么处理，暂定直接跳转回初始状态
-                next_spm_state = DMA_SPM_IDLE;
+                next_spm_state = SPM_IDLE;
             end
             default:begin
             end
@@ -464,29 +621,29 @@ module dma import cv32e40x_pkg::*;
         spm_rsp_ready = '0;
 
         unique case(spm_state)
-            // DMA_SPM_IDLE:begin
+            // SPM_IDLE:begin
 
             // end
-            DMA_WRITE_SPM_ACTIVE:begin
+            WRITE_SPM_ACTIVE:begin
                 // FIFO非空情况下，DMA发起握手
-                if(!fifoEmpty && remain_spm_reg != 0) begin
+                if(!fifo_empty && remain_spm_reg != 0) begin
                     spm_req_valid = 1'b1;
                     spm_req_we = 1'b1;
                     spm_req_addr = current_spm_addr;
-                    spm_req_wdata = dmaBuffer[rdPtr];
+                    spm_req_wdata = dma_buffer[rd_ptr];
                 end
             end
-            DMA_READ_SPM_REQ:begin
-                if(!fifoFull && remain_spm_reg != 0) begin
+            READ_SPM_REQ:begin
+                if(!fifo_full && remain_spm_reg != 0) begin
                     spm_req_valid = 1'b1;
                     spm_req_we = 1'b0;
                     spm_req_addr = current_spm_addr;
                 end
             end
-            DMA_READ_SPM_WAIT:begin
+            READ_SPM_WAIT:begin
                 // 请求被adapter接收后才进入WAIT。响应可能被adapter保持，
                 // 因而ready必须在WAIT状态拉高，不能只在REQ状态打一拍。
-                spm_rsp_ready = !fifoFull;
+                spm_rsp_ready = !fifo_full;
             end
             default:begin
             end
@@ -500,20 +657,20 @@ module dma import cv32e40x_pkg::*;
         end
         else begin
             unique case(spm_state)
-                DMA_SPM_IDLE:begin
-                    if(start_fire) begin
+                SPM_IDLE:begin
+                    if(start_pulse) begin
                         // TODO:可能需要一个地址检查，判断是否属于SPM地址空间
                         current_spm_addr <= dir_reg[0] ? src_reg : dst_reg;
                         remain_spm_reg <= len_reg;
                     end
                 end
-                DMA_READ_SPM_REQ:begin
+                READ_SPM_REQ:begin
                     if(spm_accept) begin
                         remain_spm_reg <= remain_spm_reg - 32'd4;
                         current_spm_addr <= current_spm_addr + 32'd4;
                     end
                 end
-                DMA_WRITE_SPM_ACTIVE:begin
+                WRITE_SPM_ACTIVE:begin
                     if(spm_accept) begin
                         remain_spm_reg <= remain_spm_reg - 32'd4;
                         current_spm_addr <= current_spm_addr + 32'd4;

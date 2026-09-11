@@ -7,8 +7,8 @@ C programs, loading firmware, and debugging waveforms, see
 This directory contains a self-contained, open-source CV32E40X simulation.
 It does not require UVM, a commercial simulator, or a RISC-V cross compiler.
 
-`sim_main.cpp` drives clock, reset, all scalar core inputs, one-cycle OBI
-instruction/data memories, UART, tohost, timeout, and VCD tracing. Its embedded
+`sim_main.cpp` drives clock, reset, all scalar core inputs, configurable-latency
+OBI instruction/data memories, UART, tohost, timeout, and VCD tracing. Its embedded
 RV32IM program checks integer arithmetic, load/store, branch, and multiplication.
 A write to the `tohost` address ends the test.
 
@@ -58,6 +58,24 @@ make -C tb/verilator run-all-programs
 ```
 
 Use `trace-program` instead of `run-program` to generate a VCD for a C test.
+
+## NPU GEMM regression
+
+Run the 16-case deterministic GEMM regression with the ideal memory timing:
+
+```sh
+make -C tb/verilator npu-regression
+```
+
+Run the same cases using reproducible random OBI grant stalls and response
+latencies:
+
+```sh
+make -C tb/verilator npu-random-regression
+```
+
+The covered cases, timing arguments, results, and known limitations are recorded
+in `docs/npu_gemm_regression.md`.
 
 ## Extending the environment
 

@@ -18,7 +18,7 @@ module systolic_array import cv32e40x_pkg::*;
     input logic [DIM-1:0] a_valid,
     input logic [DIM-1:0] b_valid,
     input logic [DIM-1:0] c_valid,
-
+ 
     // 脉动阵列行方向的输入
     input logic signed [INPUT_WIDTH-1:0] row_input [0:DIM-1],
 
@@ -217,15 +217,70 @@ module systolic_array import cv32e40x_pkg::*;
             end
         end
     endgenerate
-
+    
     // 输出逻辑。使用逐列连续赋值，明确表达每个输出位都有唯一驱动。
+    // result_data需要deskew错拍输出
+    logic [ACC_WIDTH-1:0] bottom_result [0:DIM-1];
+    logic bottom_valid [0:DIM-1];
+
     for (genvar result_col = 0; result_col < DIM; result_col++) begin : gen_result
-        assign result_data[result_col] =
+        assign bottom_result[result_col] =
             (dataflow == WEIGHT_STATIONARY) ? b_o[DIM-1][result_col]
                                             : c_o[DIM-1][result_col];
-        assign result_valid[result_col] =
+        assign bottom_valid[result_col] =
             (dataflow == WEIGHT_STATIONARY) ? b_valid_o[DIM-1][result_col]
                                             : c_valid_o[DIM-1][result_col];
     end
+
+    logic [ACC_WIDTH-1:0] output_array [0:DIM-2][0:DIM-1];
+    logic output_valid_array [0:DIM-2][0:DIM-1];
+
+    always_ff @(posedge clk, negedge rst_n)begin
+        if(rst_n == 1'b0) begin
+            for (int row = 0; row < DIM - 1; row++) begin
+                for (int col = 0; col < DIM; col++) begin
+                    output_array[row][col] <= '0;
+                    output_valid_array[row][col] <= '0;
+                end
+            end
+        end
+        else if(clear == 1'b1)begin
+            for (int row = 0; row < DIM - 1; row++) begin
+                for (int col = 0; col < DIM; col++) begin
+                    output_array[row][col] <= '0;
+                    output_valid_array[row][col] <= '0;
+                end
+            end
+        end
+        // 脉动阵列的最后一行输入到一个结果缓冲的buffer中
+        // buffer尺寸(DIM-1)行*DIM列
+        else if (en) begin
+            for(int col = 0;col < DIM; col++) begin
+                output_array[0][col] <= bottom_result[col];
+                output_valid_array[0][col] <= bottom_valid[col];
+                for(int row = 1;row < DIM - 1; row++) begin
+                    output_array[row][col] <= output_array[row - 1][col];
+                    output_valid_array[row][col] <= output_valid_array[row - 1][col];
+                end
+
+            end
+        end
+    end
+
+
+    
+    for (genvar col = 0; col < DIM; col++) begin : gen_output_deskew
+        if (col == DIM-1) begin : gen_direct
+            assign result_data[col]  = bottom_result[col];
+            assign result_valid[col] = bottom_valid[col];
+        end else begin : gen_delayed
+            assign result_data[col] =
+                output_array[DIM-2-col][col];
+
+            assign result_valid[col] =
+                output_valid_array[DIM-2-col][col];
+        end
+    end
+
 
 endmodule

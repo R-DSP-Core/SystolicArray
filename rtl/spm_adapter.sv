@@ -34,6 +34,7 @@ module spm_adapter import cv32e40x_pkg::*;
     // 读写起始bank
     logic [$clog2(BANK_NUM) - 1:0] write_bank_base_8bits, read_bank_base_8bits;
     logic [$clog2(BANK_NUM) - 1:0] write_bank_base_32bits, read_bank_base_32bits;
+    logic [$clog2(BANK_NUM) - 1:0] read_bank_base_8bits_q, read_bank_base_32bits_q;
 
     // // 这里不区分读写请求直接把事务请求的地址赋给w/raddr，靠w/ren来区分
     // assign waddr = spm_req_addr[$clog2(BANK_DEPTH)+$clog2(BANK_NUM)-1 -:$clog2(BANK_DEPTH)];
@@ -43,7 +44,6 @@ module spm_adapter import cv32e40x_pkg::*;
     // 32位数据需要在一拍内写入spm，也即一次同时写4个bank。DMA侧传来的地址要映射到4个连续的bank地址
     // 对于地址，DMA侧的地址为32位，而SPM有效地址为bank深度位宽（bank数由wen选定），因此需要从DMA访存地址中取低位
     // 每次填4个bank，需要让wen从8'b00001111到8'b11110000来回切换。用地址第2位来判断
-
 
     always_comb begin
         // 取地址低3位（由于低2位为0，因此bank_base只能为0或4）
@@ -109,7 +109,7 @@ module spm_adapter import cv32e40x_pkg::*;
         if(spm_rsp_valid) begin
             if(DATA_WIDTH == 8) begin
                 for (int k = 0; k < 4; k++) begin
-
+                    
                     spm_rsp_rdata[8*k +: 8] = rdata[read_bank_base_8bits_q+k];
                 end
             end
@@ -117,14 +117,12 @@ module spm_adapter import cv32e40x_pkg::*;
                 spm_rsp_rdata = rdata[read_bank_base_32bits_q];
             end
         end
-
+        
     end
 
     // spm始终ready
     assign spm_req_ready = 1'b1;
     // assign spm_rsp_valid = 1'b1;
-    logic [$clog2(BANK_NUM) - 1:0]read_bank_base_8bits_q, read_bank_base_32bits_q;
-
     // // TODO:设置一个C_SPM的bank base计数寄存器，每次写完C_SPM自增一次
     // logic [$clog2(BANK_NUM) - 1:0]write_acc_base_q;
     always_ff @(posedge clk, negedge rst_n) begin
@@ -134,23 +132,20 @@ module spm_adapter import cv32e40x_pkg::*;
             read_bank_base_32bits_q <= '0;
         end
         else begin
-
-
             // 响应被接收，valid拉低
-
             if(spm_rsp_valid && spm_rsp_ready)
                 spm_rsp_valid <= 1'b0;
 
             // spm_rsp_valid置位放在后面，防止出现旧响应被接收同一个周期接收新请求后，清零会覆盖新置位的问题
             if (spm_req_valid  && spm_req_ready) begin
                 if(!spm_req_we) begin
-
+                    
                     spm_rsp_valid <= 1'b1;
                     read_bank_base_8bits_q <= read_bank_base_8bits;
                     read_bank_base_32bits_q <= read_bank_base_32bits;
                 end
             end
-        end
+        end 
     end
 
 

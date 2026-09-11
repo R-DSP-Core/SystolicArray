@@ -46,6 +46,40 @@ module cv32e40x_verilator_top (
   input  logic        data_err_i,
   input  logic        data_exokay_i,
 
+  output logic [7:0]  dma_awid_o,
+  output logic [31:0] dma_awaddr_o,
+  output logic [2:0]  dma_awsize_o,
+  output logic [7:0]  dma_awlen_o,
+  output logic [1:0]  dma_awburst_o,
+  output logic        dma_awvalid_o,
+  input  logic        dma_awready_i,
+
+  output logic [31:0] dma_wdata_o,
+  output logic [3:0]  dma_wstrb_o,
+  output logic        dma_wlast_o,
+  output logic        dma_wvalid_o,
+  input  logic        dma_wready_i,
+
+  input  logic [7:0]  dma_bid_i,
+  input  logic [1:0]  dma_bresp_i,
+  input  logic        dma_bvalid_i,
+  output logic        dma_bready_o,
+
+  output logic [7:0]  dma_arid_o,
+  output logic [31:0] dma_araddr_o,
+  output logic [2:0]  dma_arsize_o,
+  output logic [7:0]  dma_arlen_o,
+  output logic [1:0]  dma_arburst_o,
+  output logic        dma_arvalid_o,
+  input  logic        dma_arready_i,
+
+  input  logic [7:0]  dma_rid_i,
+  input  logic [31:0] dma_rdata_i,
+  input  logic [1:0]  dma_rresp_i,
+  input  logic        dma_rlast_i,
+  input  logic        dma_rvalid_i,
+  output logic        dma_rready_o,
+
   output logic [63:0] mcycle_o,
   input  logic [63:0] time_i,
 
@@ -114,12 +148,14 @@ module cv32e40x_verilator_top (
   cv32e40x_if_c_obi #(
     .REQ_TYPE(obi_data_req_t), .RESP_TYPE(obi_data_resp_t)
   ) dma_cfg_if();
-  cv32e40x_if_c_obi #(
-    .REQ_TYPE(obi_data_req_t), .RESP_TYPE(obi_data_resp_t)
-  ) dma_mem_if();
-  cv32e40x_if_c_obi #(
-    .REQ_TYPE(obi_data_req_t), .RESP_TYPE(obi_data_resp_t)
-  ) fabric_mem_if();
+  axi4_lite_if dma_cfg_axi_if (
+    .aclk     (clk_i),
+    .areset_n (rst_ni)
+  );
+  axi4_full_if dma_mem_axi_if (
+    .aclk     (clk_i),
+    .areset_n (rst_ni)
+  );
 
   cpu_data_router #(
     .DMA_MMIO_BASE_ADDR(DMA_MMIO_BASE)
@@ -135,6 +171,13 @@ module cv32e40x_verilator_top (
     .m_cpu_mem_if(cpu_mem_if.master), .m_dma_cfg_if(dma_cfg_if.master)
   );
 
+  obi_to_axi4_lite dma_cfg_bridge_i (
+    .clk            (clk_i),
+    .rst_n          (rst_ni),
+    .s_obi_if       (dma_cfg_if.slave),
+    .m_axi4_lite_if (dma_cfg_axi_if.master)
+  );
+
   logic dma_spm_valid, dma_spm_ready, dma_spm_we;
   logic [31:0] dma_spm_addr, dma_spm_wdata;
   logic dma_spm_rsp_ready, dma_spm_rsp_valid;
@@ -142,7 +185,8 @@ module cv32e40x_verilator_top (
 
   dma dma_i (
     .clk(clk_i), .rst_n(rst_ni),
-    .s_c_obi_cfg_if(dma_cfg_if.slave), .m_c_obi_mem_if(dma_mem_if.master),
+    .s_axi4_lite_if(dma_cfg_axi_if.slave),
+    .m_axi4_full_if(dma_mem_axi_if.master),
     .spm_req_valid(dma_spm_valid), .spm_req_addr(dma_spm_addr),
     .spm_req_we(dma_spm_we), .spm_req_wdata(dma_spm_wdata),
     .spm_req_ready(dma_spm_ready),
@@ -151,26 +195,56 @@ module cv32e40x_verilator_top (
     .spm_rsp_rdata(dma_spm_rsp_rdata)
   );
 
-  obi_mem_arbiter obi_mem_arbiter_i (
-    .clk(clk_i), .rst_n(rst_ni),
-    .s_cpu_if(cpu_mem_if.slave), .s_dma_if(dma_mem_if.slave),
-    .m_mem_if(fabric_mem_if.master)
-  );
+  // CPU继续使用标量OBI端口；DMA的AXI4-FULL端口独立暴露给C++内存模型。
+  // 两个接口在testbench中访问同一份RAM。
+  assign data_req_o     = cpu_mem_if.s_req.req;
+  assign data_addr_o    = cpu_mem_if.req_payload.addr;
+  assign data_atop_o    = cpu_mem_if.req_payload.atop;
+  assign data_we_o      = cpu_mem_if.req_payload.we;
+  assign data_be_o      = cpu_mem_if.req_payload.be;
+  assign data_wdata_o   = cpu_mem_if.req_payload.wdata;
+  assign data_memtype_o = cpu_mem_if.req_payload.memtype;
+  assign data_prot_o    = cpu_mem_if.req_payload.prot;
+  assign data_dbg_o     = cpu_mem_if.req_payload.dbg;
+  assign cpu_mem_if.s_gnt.gnt = data_gnt_i;
+  assign cpu_mem_if.s_rvalid.rvalid = data_rvalid_i;
+  assign cpu_mem_if.resp_payload.rdata = data_rdata_i;
+  assign cpu_mem_if.resp_payload.err = {1'b0, data_err_i};
+  assign cpu_mem_if.resp_payload.exokay = data_exokay_i;
 
-  assign data_req_o     = fabric_mem_if.s_req.req;
-  assign data_addr_o    = fabric_mem_if.req_payload.addr;
-  assign data_atop_o    = fabric_mem_if.req_payload.atop;
-  assign data_we_o      = fabric_mem_if.req_payload.we;
-  assign data_be_o      = fabric_mem_if.req_payload.be;
-  assign data_wdata_o   = fabric_mem_if.req_payload.wdata;
-  assign data_memtype_o = fabric_mem_if.req_payload.memtype;
-  assign data_prot_o    = fabric_mem_if.req_payload.prot;
-  assign data_dbg_o     = fabric_mem_if.req_payload.dbg;
-  assign fabric_mem_if.s_gnt.gnt = data_gnt_i;
-  assign fabric_mem_if.s_rvalid.rvalid = data_rvalid_i;
-  assign fabric_mem_if.resp_payload.rdata = data_rdata_i;
-  assign fabric_mem_if.resp_payload.err = {1'b0, data_err_i};
-  assign fabric_mem_if.resp_payload.exokay = data_exokay_i;
+  assign dma_awid_o    = dma_mem_axi_if.awid;
+  assign dma_awaddr_o  = dma_mem_axi_if.awaddr;
+  assign dma_awsize_o  = dma_mem_axi_if.awsize;
+  assign dma_awlen_o   = dma_mem_axi_if.awlen;
+  assign dma_awburst_o = dma_mem_axi_if.awburst;
+  assign dma_awvalid_o = dma_mem_axi_if.awvalid;
+  assign dma_mem_axi_if.awready = dma_awready_i;
+
+  assign dma_wdata_o   = dma_mem_axi_if.wdata;
+  assign dma_wstrb_o   = dma_mem_axi_if.wstrb;
+  assign dma_wlast_o   = dma_mem_axi_if.wlast;
+  assign dma_wvalid_o  = dma_mem_axi_if.wvalid;
+  assign dma_mem_axi_if.wready = dma_wready_i;
+
+  assign dma_mem_axi_if.bid    = dma_bid_i;
+  assign dma_mem_axi_if.bresp  = dma_bresp_i;
+  assign dma_mem_axi_if.bvalid = dma_bvalid_i;
+  assign dma_bready_o = dma_mem_axi_if.bready;
+
+  assign dma_arid_o    = dma_mem_axi_if.arid;
+  assign dma_araddr_o  = dma_mem_axi_if.araddr;
+  assign dma_arsize_o  = dma_mem_axi_if.arsize;
+  assign dma_arlen_o   = dma_mem_axi_if.arlen;
+  assign dma_arburst_o = dma_mem_axi_if.arburst;
+  assign dma_arvalid_o = dma_mem_axi_if.arvalid;
+  assign dma_mem_axi_if.arready = dma_arready_i;
+
+  assign dma_mem_axi_if.rid    = dma_rid_i;
+  assign dma_mem_axi_if.rdata  = dma_rdata_i;
+  assign dma_mem_axi_if.rresp  = dma_rresp_i;
+  assign dma_mem_axi_if.rlast  = dma_rlast_i;
+  assign dma_mem_axi_if.rvalid = dma_rvalid_i;
+  assign dma_rready_o = dma_mem_axi_if.rready;
 
   // DMA请求按地址分发到A/B SPM。adapter负责32bit与4个8bit bank之间
   // 的拆分/拼接，并为同步读数据生成响应valid。
@@ -365,6 +439,7 @@ module cv32e40x_verilator_top (
   logic signed [31:0] array_d_input [0:7];
   logic signed [31:0] array_result_data [0:7];
   logic [7:0] array_result_valid;
+  logic [7:0] array_result_fire;
   logic result_writer_start;
   logic [$clog2(SPM_DEPTH)-1:0] result_writer_base;
 
@@ -403,7 +478,9 @@ module cv32e40x_verilator_top (
     .array_b_input_o  (array_b_input),
     .array_d_input_o  (array_d_input),
     .array_result_data_i(array_result_data),
-    .array_result_valid_i(array_result_valid),
+    // PE和deskew寄存器在array_en=0时保持valid。controller只能在阵列
+    // 真正推进的周期消费结果，否则REQ/WAIT停顿会重复累计同一结果。
+    .array_result_valid_i(array_result_fire),
     .result_base_o    (result_writer_base),
     .result_start_o   (result_writer_start)
   );
@@ -417,13 +494,24 @@ module cv32e40x_verilator_top (
     .result_data(array_result_data), .result_valid(array_result_valid)
   );
 
-  c_spm_result_writer #(.ARRAY_DIM(8), .SPM_DEPTH(SPM_DEPTH), .ACC_WIDTH(32))
-      c_spm_result_writer_i (
-    .clk(clk_i), .rst_n(rst_ni),
-    .start_i(result_writer_start), .base_row_i(result_writer_base),
-    .result_valid_i(array_result_valid), .result_data_i(array_result_data),
-    .wen_o(c_result_wen), .waddr_o(c_result_waddr), .wdata_o(c_result_wdata)
-  );
+  // systolic_array已经在内部完成输出deskew，因此这里不再例化旧的
+  // c_spm_result_writer。对齐后的结果只在阵列实际推进时消费一次：同一
+  // 个fire既驱动controller校验和，也作为对应C_SPM bank的写使能。
+  // 这里只保留结果起始row和逐行递增计数。
+  assign array_result_fire = array_result_valid & {8{array_en}};
+  assign c_result_wen = array_result_fire;
+  for (genvar result_bank = 0; result_bank < 8; result_bank++) begin : gen_c_result_data
+    assign c_result_wdata[result_bank] = array_result_data[result_bank];
+  end
+
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni)
+      c_result_waddr <= '0;
+    else if (result_writer_start)
+      c_result_waddr <= result_writer_base;
+    else if (|c_result_wen)
+      c_result_waddr <= c_result_waddr + 1'b1;
+  end
 
   // 当前不支持XIF压缩指令。
   assign xif.compressed_ready = 1'b0;

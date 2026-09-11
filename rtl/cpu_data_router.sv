@@ -48,7 +48,8 @@ module cpu_data_router import cv32e40x_pkg::*;
     // main-memory arbiter.
     cv32e40x_if_c_obi.master m_cpu_mem_if,
 
-    // DMA MMIO path.  Connect this interface to dma.s_c_obi_cfg_if.
+    // DMA MMIO path.  Connect this interface to obi_to_axi4_lite.s_obi_if;
+    // the bridge then drives dma.s_axi4_lite_if.
     cv32e40x_if_c_obi.master m_dma_cfg_if
 );
 

@@ -21,7 +21,6 @@ module scratchpad import cv32e40x_pkg::*;
     // 读端口
     input logic [BANK_NUM - 1:0] ren,
     input logic [$clog2(BANK_DEPTH)-1:0] raddr,
-    // output logic [BANK_NUM - 1:0] rvalid,
     output logic [DATA_WIDTH - 1:0] rdata [0:BANK_NUM-1]
 );
 

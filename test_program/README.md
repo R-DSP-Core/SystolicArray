@@ -17,6 +17,8 @@ Available programs:
 - `arithmetic`: RV32IM arithmetic, division, remainder, and logical operations.
 - `memory`: array load/store, copy, comparison, and checksum.
 - `matmul`: a small software 2x2 matrix multiplication useful as an accelerator baseline.
+- `npu_full`: CPU/XIF/DMA/SPM/systolic-array end-to-end regression with 16
+  parameterized single-tile GEMM cases and full C matrix checking.
 
 The directory layout is intentionally flat:
 

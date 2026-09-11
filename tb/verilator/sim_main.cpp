@@ -10,7 +10,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <cstdint>
+#include <deque>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -24,7 +26,7 @@ constexpr uint32_t kMemoryBytes = 64u * 1024u;
 constexpr uint32_t kMemoryWords = kMemoryBytes / 4u;
 constexpr uint32_t kUartAddress = 0x10000000u;
 constexpr uint32_t kTohostAddress = 0x10000004u;
-constexpr uint64_t kTimeoutCycles = 10000u;
+constexpr uint64_t kDefaultTimeoutCycles = 200000u;
 constexpr uint32_t kNop = 0x00000013u;
 
 struct BusResponse {
@@ -33,6 +35,46 @@ struct BusResponse {
     bool error = false;
 };
 
+struct PendingResponse {
+    uint64_t due_cycle = 0;
+    BusResponse response;
+};
+
+std::string argument_value(int argc, char **argv, const std::string &prefix) {
+    for (int i = 1; i < argc; ++i) {
+        const std::string argument(argv[i]);
+        if (argument.rfind(prefix, 0) == 0) {
+            return argument.substr(prefix.size());
+        }
+    }
+    return {};
+}
+
+bool has_argument(int argc, char **argv, const std::string &argument) {
+    for (int i = 1; i < argc; ++i) {
+        if (argv[i] == argument) {
+            return true;
+        }
+    }
+    return false;
+}
+
+uint64_t unsigned_argument(int argc, char **argv, const std::string &prefix,
+                           uint64_t default_value) {
+    const std::string text = argument_value(argc, argv, prefix);
+    if (text.empty()) {
+        return default_value;
+    }
+
+    char *end = nullptr;
+    const unsigned long long value = std::strtoull(text.c_str(), &end, 0);
+    if (end == text.c_str() || *end != '\0') {
+        std::cerr << "Invalid numeric argument " << prefix << text << '\n';
+        std::exit(2);
+    }
+    return static_cast<uint64_t>(value);
+}
+
 class Simulator {
   public:
     Simulator(int argc, char **argv)
@@ -40,7 +82,29 @@ class Simulator {
           top_(std::make_unique<Vcv32e40x_verilator_top>(context_.get())),
           memory_(kMemoryWords, kNop) {
         context_->commandArgs(argc, argv);
+        timeout_cycles_ = unsigned_argument(argc, argv, "+timeout_cycles=",
+                                            kDefaultTimeoutCycles);
+        max_response_latency_ = static_cast<uint32_t>(
+            unsigned_argument(argc, argv, "+mem_max_latency=", 1u));
+        gnt_stall_percent_ = static_cast<uint32_t>(
+            unsigned_argument(argc, argv, "+mem_gnt_stall_pct=", 0u));
+        random_state_ = static_cast<uint32_t>(
+            unsigned_argument(argc, argv, "+mem_seed=", 1u));
+        dma_axi_debug_ = has_argument(argc, argv, "+dma_axi_debug");
+        if (max_response_latency_ == 0u || gnt_stall_percent_ > 99u) {
+            std::cerr << "+mem_max_latency must be >= 1 and "
+                         "+mem_gnt_stall_pct must be <= 99\n";
+            std::exit(2);
+        }
+        if (random_state_ == 0u) {
+            random_state_ = 1u;
+        }
         initialize_inputs();
+
+        std::cout << "Memory timing: seed=" << random_state_
+                  << " max_latency=" << max_response_latency_
+                  << " gnt_stall_pct=" << gnt_stall_percent_
+                  << " timeout=" << timeout_cycles_ << '\n';
     }
 
     ~Simulator() {
@@ -114,7 +178,7 @@ class Simulator {
         }
         top_->rst_ni = 1;
 
-        while (!finished_ && cycle_count_ < kTimeoutCycles) {
+        while (!finished_ && cycle_count_ < timeout_cycles_) {
             tick(true);
             ++cycle_count_;
         }
@@ -154,6 +218,17 @@ class Simulator {
         top_->data_rdata_i = 0;
         top_->data_err_i = 0;
         top_->data_exokay_i = 1;
+        top_->dma_awready_i = 0;
+        top_->dma_wready_i = 0;
+        top_->dma_bid_i = 0;
+        top_->dma_bresp_i = 0;
+        top_->dma_bvalid_i = 0;
+        top_->dma_arready_i = 0;
+        top_->dma_rid_i = 0;
+        top_->dma_rdata_i = 0;
+        top_->dma_rresp_i = 0;
+        top_->dma_rlast_i = 0;
+        top_->dma_rvalid_i = 0;
         top_->time_i = 0;
         top_->irq_i = 0;
         top_->wu_wfe_i = 0;
@@ -167,13 +242,157 @@ class Simulator {
         top_->fetch_enable_i = 1;
     }
 
+    uint32_t random_word() {
+        uint32_t value = random_state_;
+        value ^= value << 13;
+        value ^= value >> 17;
+        value ^= value << 5;
+        random_state_ = value;
+        return value;
+    }
+
+    bool grant_request(bool request, std::size_t pending_count) {
+        if (!request || pending_count >= kMaxPendingResponses) {
+            return false;
+        }
+        return (random_word() % 100u) >= gnt_stall_percent_;
+    }
+
+    uint32_t random_response_latency() {
+        return 1u + (random_word() % max_response_latency_);
+    }
+
     void settle_grants() {
-        // The memory accepts every request immediately. Re-evaluate once so
-        // the combinational OBI grant is visible before the rising edge.
+        // req必须独立于gnt。先观察请求，再为本周期生成一次稳定的随机
+        // grant决定，随后重新求值让组合OBI路径在上升沿前稳定。
         top_->eval();
-        top_->instr_gnt_i = top_->instr_req_o;
-        top_->data_gnt_i = top_->data_req_o;
+        top_->instr_gnt_i = grant_request(top_->instr_req_o,
+                                          instr_pending_.size());
+        top_->data_gnt_i = grant_request(top_->data_req_o,
+                                         data_pending_.size());
         top_->eval();
+    }
+
+    void drive_dma_axi_inputs() {
+        top_->dma_awready_i = !dma_write_active_ && !dma_bvalid_;
+        top_->dma_wready_i = dma_write_active_ && !dma_bvalid_;
+        top_->dma_bid_i = dma_write_id_;
+        top_->dma_bresp_i = dma_bresp_;
+        top_->dma_bvalid_i = dma_bvalid_;
+
+        top_->dma_arready_i = !dma_read_active_;
+        top_->dma_rid_i = dma_read_id_;
+        top_->dma_rvalid_i = dma_read_active_;
+        top_->dma_rdata_i =
+            dma_read_addr_ < kMemoryBytes
+                ? memory_[dma_read_addr_ >> 2]
+                : 0u;
+        top_->dma_rresp_i =
+            (!dma_read_protocol_error_ && dma_read_addr_ < kMemoryBytes &&
+             (dma_read_addr_ & 3u) == 0u)
+                ? 0u
+                : 2u;
+        top_->dma_rlast_i = dma_read_active_ && dma_read_beats_left_ == 1u;
+    }
+
+    void handle_dma_axi_handshakes(bool aw_fire, uint8_t awid,
+                                   uint32_t awaddr, uint8_t awlen,
+                                   uint8_t awsize, uint8_t awburst,
+                                   bool w_fire, uint32_t wdata,
+                                   uint8_t wstrb, bool wlast,
+                                   bool b_fire, bool ar_fire, uint8_t arid,
+                                   uint32_t araddr, uint8_t arlen,
+                                   uint8_t arsize, uint8_t arburst,
+                                   bool r_fire) {
+        if (aw_fire) {
+            if (dma_axi_debug_) {
+                std::cout << "[DMA AXI] AW addr=0x" << std::hex << awaddr
+                          << " len=" << std::dec << (static_cast<unsigned>(awlen) + 1u)
+                          << '\n';
+            }
+            dma_write_active_ = true;
+            dma_write_addr_ = awaddr;
+            dma_write_beats_left_ = static_cast<uint16_t>(awlen) + 1u;
+            dma_write_id_ = awid;
+            dma_bresp_ = (awsize == 2u && awburst == 1u &&
+                          (awaddr & 3u) == 0u)
+                             ? 0u
+                             : 2u;
+        }
+
+        if (w_fire) {
+            const bool expected_last = dma_write_beats_left_ == 1u;
+            if (!dma_write_active_ || dma_write_beats_left_ == 0u ||
+                wlast != expected_last) {
+                dma_bresp_ = 2u;
+            }
+            if (dma_write_active_ && dma_write_addr_ < kMemoryBytes) {
+                uint32_t &word = memory_[dma_write_addr_ >> 2];
+                for (unsigned byte = 0; byte < 4; ++byte) {
+                    if ((wstrb >> byte) & 1u) {
+                        const uint32_t mask = 0xffu << (byte * 8u);
+                        word = (word & ~mask) | (wdata & mask);
+                    }
+                }
+            } else {
+                dma_bresp_ = 2u;
+            }
+            if (dma_write_beats_left_ != 0u) {
+                --dma_write_beats_left_;
+            }
+            dma_write_addr_ += 4u;
+            if (expected_last) {
+                dma_write_active_ = false;
+                dma_bvalid_ = true;
+                if (dma_axi_debug_) {
+                    std::cout << "[DMA AXI] WLAST resp="
+                              << static_cast<unsigned>(dma_bresp_) << '\n';
+                }
+            }
+        }
+
+        if (b_fire) {
+            dma_bvalid_ = false;
+            dma_bresp_ = 0u;
+        }
+
+        if (ar_fire) {
+            if (dma_axi_debug_) {
+                std::cout << "[DMA AXI] AR addr=0x" << std::hex << araddr
+                          << " len=" << std::dec << (static_cast<unsigned>(arlen) + 1u)
+                          << '\n';
+            }
+            dma_read_active_ = true;
+            dma_read_addr_ = araddr;
+            dma_read_beats_left_ = static_cast<uint16_t>(arlen) + 1u;
+            dma_read_id_ = arid;
+            dma_read_protocol_error_ =
+                arsize != 2u || arburst != 1u || (araddr & 3u) != 0u;
+        }
+
+        if (r_fire) {
+            if (dma_read_beats_left_ != 0u) {
+                --dma_read_beats_left_;
+            }
+            dma_read_addr_ += 4u;
+            if (dma_read_beats_left_ == 0u) {
+                dma_read_active_ = false;
+                dma_read_protocol_error_ = false;
+                if (dma_axi_debug_) {
+                    std::cout << "[DMA AXI] RLAST\n";
+                }
+            }
+        }
+    }
+
+    void enqueue_response(std::deque<PendingResponse> &queue,
+                          const BusResponse &response) {
+        uint64_t due_cycle = cycle_count_ + random_response_latency();
+        // OBI响应没有事务ID，保持请求顺序；同一接口每周期最多返回一笔。
+        if (!queue.empty() && due_cycle <= queue.back().due_cycle) {
+            due_cycle = queue.back().due_cycle + 1u;
+        }
+        queue.push_back({due_cycle, response});
     }
 
     BusResponse make_instruction_response(bool request, uint32_t address) const {
@@ -231,12 +450,23 @@ class Simulator {
     }
 
     void drive_response_inputs() {
-        top_->instr_rvalid_i = instr_response_.valid;
-        top_->instr_rdata_i = instr_response_.data;
-        top_->instr_err_i = instr_response_.error;
-        top_->data_rvalid_i = data_response_.valid;
-        top_->data_rdata_i = data_response_.data;
-        top_->data_err_i = data_response_.error;
+        instr_response_driven_ = !instr_pending_.empty() &&
+                                 instr_pending_.front().due_cycle <= cycle_count_;
+        data_response_driven_ = !data_pending_.empty() &&
+                                data_pending_.front().due_cycle <= cycle_count_;
+
+        const BusResponse instr = instr_response_driven_
+                                      ? instr_pending_.front().response
+                                      : BusResponse{};
+        const BusResponse data = data_response_driven_
+                                     ? data_pending_.front().response
+                                     : BusResponse{};
+        top_->instr_rvalid_i = instr.valid;
+        top_->instr_rdata_i = instr.data;
+        top_->instr_err_i = instr.error;
+        top_->data_rvalid_i = data.valid;
+        top_->data_rdata_i = data.data;
+        top_->data_err_i = data.error;
     }
 
     void evaluate_and_dump() {
@@ -258,6 +488,7 @@ class Simulator {
         top_->clk_i = 0;
         top_->time_i = cycle_count_;
         drive_response_inputs();
+        drive_dma_axi_inputs();
         settle_grants();
 
         const bool instr_request = top_->instr_req_o && top_->instr_gnt_i;
@@ -267,16 +498,52 @@ class Simulator {
         const uint32_t data_address = top_->data_addr_o;
         const uint8_t data_be = top_->data_be_o;
         const uint32_t data_wdata = top_->data_wdata_o;
+        const bool dma_aw_fire = top_->dma_awvalid_o && top_->dma_awready_i;
+        const uint8_t dma_awid = top_->dma_awid_o;
+        const uint32_t dma_awaddr = top_->dma_awaddr_o;
+        const uint8_t dma_awlen = top_->dma_awlen_o;
+        const uint8_t dma_awsize = top_->dma_awsize_o;
+        const uint8_t dma_awburst = top_->dma_awburst_o;
+        const bool dma_w_fire = top_->dma_wvalid_o && top_->dma_wready_i;
+        const uint32_t dma_wdata = top_->dma_wdata_o;
+        const uint8_t dma_wstrb = top_->dma_wstrb_o;
+        const bool dma_wlast = top_->dma_wlast_o;
+        const bool dma_b_fire = top_->dma_bvalid_i && top_->dma_bready_o;
+        const bool dma_ar_fire = top_->dma_arvalid_o && top_->dma_arready_i;
+        const uint8_t dma_arid = top_->dma_arid_o;
+        const uint32_t dma_araddr = top_->dma_araddr_o;
+        const uint8_t dma_arlen = top_->dma_arlen_o;
+        const uint8_t dma_arsize = top_->dma_arsize_o;
+        const uint8_t dma_arburst = top_->dma_arburst_o;
+        const bool dma_r_fire = top_->dma_rvalid_i && top_->dma_rready_o;
 
         half_cycle(true);
+        if (instr_response_driven_) {
+            instr_pending_.pop_front();
+        }
+        if (data_response_driven_) {
+            data_pending_.pop_front();
+        }
         handle_accepted_data_request(data_request, data_write, data_address,
                                      data_be, data_wdata);
+        handle_dma_axi_handshakes(
+            dma_aw_fire, dma_awid, dma_awaddr, dma_awlen, dma_awsize,
+            dma_awburst, dma_w_fire, dma_wdata, dma_wstrb, dma_wlast,
+            dma_b_fire, dma_ar_fire, dma_arid, dma_araddr, dma_arlen,
+            dma_arsize, dma_arburst, dma_r_fire);
 
-        instr_response_ = make_instruction_response(instr_request, instr_address);
-        data_response_ = make_data_response(data_request, data_write, data_address);
-        if (!count_time) {
-            instr_response_ = {};
-            data_response_ = {};
+        if (count_time) {
+            if (instr_request) {
+                enqueue_response(instr_pending_,
+                    make_instruction_response(true, instr_address));
+            }
+            if (data_request) {
+                enqueue_response(data_pending_,
+                    make_data_response(true, data_write, data_address));
+            }
+        } else {
+            instr_pending_.clear();
+            data_pending_.clear();
         }
         half_cycle(false);
     }
@@ -284,34 +551,34 @@ class Simulator {
     std::unique_ptr<VerilatedContext> context_;
     std::unique_ptr<Vcv32e40x_verilator_top> top_;
     std::vector<uint32_t> memory_;
-    BusResponse instr_response_;
-    BusResponse data_response_;
+    static constexpr std::size_t kMaxPendingResponses = 32u;
+    std::deque<PendingResponse> instr_pending_;
+    std::deque<PendingResponse> data_pending_;
+    bool instr_response_driven_ = false;
+    bool data_response_driven_ = false;
+    bool dma_write_active_ = false;
+    uint32_t dma_write_addr_ = 0;
+    uint16_t dma_write_beats_left_ = 0;
+    uint8_t dma_write_id_ = 0;
+    bool dma_bvalid_ = false;
+    uint8_t dma_bresp_ = 0;
+    bool dma_read_active_ = false;
+    uint32_t dma_read_addr_ = 0;
+    uint16_t dma_read_beats_left_ = 0;
+    uint8_t dma_read_id_ = 0;
+    bool dma_read_protocol_error_ = false;
     uint64_t cycle_count_ = 0;
+    uint64_t timeout_cycles_ = kDefaultTimeoutCycles;
+    uint32_t max_response_latency_ = 1u;
+    uint32_t gnt_stall_percent_ = 0u;
+    uint32_t random_state_ = 1u;
     uint32_t exit_status_ = 0;
     bool finished_ = false;
+    bool dma_axi_debug_ = false;
 #if VM_TRACE
     std::unique_ptr<VerilatedVcdC> trace_;
 #endif
 };
-
-std::string argument_value(int argc, char **argv, const std::string &prefix) {
-    for (int i = 1; i < argc; ++i) {
-        const std::string argument(argv[i]);
-        if (argument.rfind(prefix, 0) == 0) {
-            return argument.substr(prefix.size());
-        }
-    }
-    return {};
-}
-
-bool has_argument(int argc, char **argv, const std::string &argument) {
-    for (int i = 1; i < argc; ++i) {
-        if (argv[i] == argument) {
-            return true;
-        }
-    }
-    return false;
-}
 
 }  // namespace
 

@@ -2,6 +2,8 @@
 
 #include "runtime.h"
 
+typedef signed char int8_t;
+
 #define DMA_BASE       0x40000000u
 #define DMA_SRC        (*(volatile uint32_t *)(DMA_BASE + 0x00u))
 #define DMA_DST        (*(volatile uint32_t *)(DMA_BASE + 0x04u))
@@ -31,7 +33,7 @@
 //   bit0: 0=OS, 1=WS；bit1: 0=PROPAGATE, 1=COMPUTE。
 // 第一轮权重装载选择PROPAGATE缓冲，装载完成后RTL会自动切到COMPUTE。
 #define NPU_MODE_WS    ((1u << 0) | (0u << 1))
-#define NPU_RSP_ERROR  0x80000000u
+#define NPU_MAX_ELEMENTS (NPU_ARRAY_DIM * NPU_ARRAY_DIM)
 
 enum {
     NPU_MATMUL_OK                = 0,
@@ -45,7 +47,9 @@ enum {
 };
 
 typedef struct {
-    uint64_t dma_cycles;
+    uint64_t cpu_reference_cycles;
+    uint64_t dma_a_cycles;
+    uint64_t dma_b_cycles;
     uint64_t config_cycles;
     uint64_t load_weight_cycles;
     uint64_t compute_cycles;
@@ -90,8 +94,12 @@ static const uint32_t c_spm_probe[16] __attribute__((aligned(4))) = {
     0x31415926u, 0x27182818u, 0xa5a5a5a5u, 0x5a5a5a5au
 };
 static uint32_t c_spm_probe_readback[16] __attribute__((aligned(4)));
-static int matrix_c_readback[3 * NPU_ARRAY_DIM] __attribute__((aligned(4)));
-static int matrix_c_reference[3 * NPU_ARRAY_DIM] __attribute__((aligned(4)));
+// 参数化回归使用的工作区。当前硬件尚未支持tiling，因此最大矩阵均为8x8。
+// A/B仍采用“每个逻辑行固定8字节”的SPM布局，C每行固定8个32位结果。
+static uint8_t regression_a[NPU_MAX_ELEMENTS] __attribute__((aligned(4)));
+static uint8_t regression_b[NPU_MAX_ELEMENTS] __attribute__((aligned(4)));
+static int regression_c_readback[NPU_MAX_ELEMENTS] __attribute__((aligned(4)));
+static int regression_c_reference[NPU_MAX_ELEMENTS] __attribute__((aligned(4)));
 
 static int dma_wait_for_completion(void)
 {
@@ -233,43 +241,21 @@ static inline uint32_t npu_compute(uint32_t a_spm_row,
 }
 
 // 根据与硬件相同的8字节row布局计算软件黄金校验和。
-// COMPUTE响应仍返回有效阵列输出之和；与此同时，c_spm_result_writer会把
-// 完整结果矩阵写入C_SPM，因此程序同时检查checksum和逐元素结果。
+// COMPUTE响应仍返回有效阵列输出之和；与此同时，systolic_array内部完成
+// 输出deskew，顶层把对齐后的结果直接逐行写入C_SPM。因此程序同时检查
+// checksum和逐元素结果。
 // noinline和volatile读取保证固定测试矩阵不会被-O2提前折叠成常数，
 // 这里测到的周期确实来自CPU逐元素执行乘加循环。
 static __attribute__((noinline))
-uint32_t matmul_reference_checksum(const volatile uint8_t *a,
-                                   const volatile uint8_t *b,
-                                   uint32_t m,
-                                   uint32_t n,
-                                   uint32_t k)
+uint32_t matmul_reference_matrix(const volatile uint8_t *a,
+                                 const volatile uint8_t *b,
+                                 uint32_t m,
+                                 uint32_t n,
+                                 uint32_t k,
+                                 int *c)
 {
     uint32_t checksum = 0u;
 
-    for (uint32_t row = 0; row < m; ++row) {
-        for (uint32_t col = 0; col < n; ++col) {
-            int accumulator = 0;
-
-            for (uint32_t inner = 0; inner < k; ++inner) {
-                int a_value = (int)(signed char)a[row * NPU_ARRAY_DIM + inner];
-                int b_value = (int)(signed char)b[inner * NPU_ARRAY_DIM + col];
-                accumulator += a_value * b_value;
-            }
-
-            checksum += (uint32_t)accumulator;
-        }
-    }
-
-    return checksum;
-}
-
-static void matmul_reference_matrix(const volatile uint8_t *a,
-                                    const volatile uint8_t *b,
-                                    uint32_t m,
-                                    uint32_t n,
-                                    uint32_t k,
-                                    int *c)
-{
     for (uint32_t row = 0; row < m; ++row) {
         for (uint32_t col = 0; col < NPU_ARRAY_DIM; ++col) {
             int accumulator = 0;
@@ -283,8 +269,12 @@ static void matmul_reference_matrix(const volatile uint8_t *a,
                 }
             }
             c[row * NPU_ARRAY_DIM + col] = accumulator;
+            if (col < n)
+                checksum += (uint32_t)accumulator;
         }
     }
+
+    return checksum;
 }
 
 // 封装当前硬件支持的WS矩阵乘完整流程。
@@ -319,7 +309,9 @@ static int npu_matmul_ws(const uint8_t *a_spm_layout,
         return NPU_MATMUL_BAD_ARGUMENT;
     }
 
-    perf_o->dma_cycles         = 0u;
+    perf_o->cpu_reference_cycles = 0u;
+    perf_o->dma_a_cycles       = 0u;
+    perf_o->dma_b_cycles       = 0u;
     perf_o->config_cycles      = 0u;
     perf_o->load_weight_cycles = 0u;
     perf_o->compute_cycles     = 0u;
@@ -333,12 +325,14 @@ static int npu_matmul_ws(const uint8_t *a_spm_layout,
                         m * NPU_ARRAY_DIM) != 0) {
         return NPU_MATMUL_DMA_A_FAILED;
     }
+    perf_o->dma_a_cycles = tb_read_mcycle() - phase_start;
 
+    phase_start = tb_read_mcycle();
     if (dma_copy_to_spm(b_spm_layout, B_SPM_BASE,
                         k * NPU_ARRAY_DIM) != 0) {
         return NPU_MATMUL_DMA_B_FAILED;
     }
-    perf_o->dma_cycles = tb_read_mcycle() - phase_start;
+    perf_o->dma_b_cycles = tb_read_mcycle() - phase_start;
 
     // 当前CONFIG的arg0表示需要读取的A_SPM row数，也就是M维运行长度。
     phase_start = tb_read_mcycle();
@@ -357,14 +351,15 @@ static int npu_matmul_ws(const uint8_t *a_spm_layout,
     }
 
     // arg0=0：从A_SPM第0行开始读取M行；
-    // arg1=0：c_spm_result_writer从C_SPM第0行开始写结果。
+    // arg1=0：顶层C_SPM行计数器从第0行开始写结果。
     // 指令返回时，response是所有有效输出的校验和。
     phase_start = tb_read_mcycle();
     *checksum_o = npu_compute(0u, 0u);
     perf_o->compute_cycles = tb_read_mcycle() - phase_start;
-    if ((*checksum_o & NPU_RSP_ERROR) != 0u) {
-        return NPU_MATMUL_COMPUTE_FAILED;
-    }
+    // accelerator_ctl当前把错误标志编码到返回值bit31，但合法的32位
+    // checksum也可能使用bit31（尤其是包含负数的矩阵）。因此这里不能
+    // 单独依据bit31判断COMPUTE失败；有效参数下改由checksum和C_SPM
+    // 逐元素结果共同判定。该接口歧义记录在回归说明文档中。
 
     // C_SPM为8个32位bank，一个逻辑结果行占8个word。
     phase_start = tb_read_mcycle();
@@ -389,44 +384,303 @@ static void print_cycles(const char *name, uint64_t cycles)
     tb_putchar('\n');
 }
 
-// 以两位小数打印numerator/denominator。这里使用整数运算，避免裸机程序
-// 引入浮点运行库。例如150会打印为1.50x。
-static void print_speedup(const char *name,
-                          uint64_t numerator,
-                          uint64_t denominator)
+static void print_cycle_value(uint64_t cycles)
 {
-    uint32_t ratio_x100;
+    if ((cycles >> 32) != 0u) {
+        tb_print_hex((uint32_t)(cycles >> 32));
+        tb_putchar(':');
+        tb_print_hex((uint32_t)cycles);
+    } else {
+        tb_print_dec((int)(uint32_t)cycles);
+    }
+}
+
+static uint64_t perf_accounted_cycles(const npu_matmul_perf_t *perf)
+{
+    return perf->dma_a_cycles + perf->dma_b_cycles +
+           perf->config_cycles + perf->load_weight_cycles +
+           perf->compute_cycles + perf->output_dma_cycles;
+}
+
+static void print_perf_breakdown(const char *heading,
+                                 const npu_matmul_perf_t *perf)
+{
+    uint64_t accounted = perf_accounted_cycles(perf);
+    uint64_t overhead = perf->total_cycles >= accounted ?
+                        perf->total_cycles - accounted : 0u;
+
+    tb_puts(heading);
+    tb_puts("  dma_a dma_b config load_weight compute dma_c overhead total:");
+    print_cycle_value(perf->dma_a_cycles);       tb_putchar(' ');
+    print_cycle_value(perf->dma_b_cycles);       tb_putchar(' ');
+    print_cycle_value(perf->config_cycles);      tb_putchar(' ');
+    print_cycle_value(perf->load_weight_cycles); tb_putchar(' ');
+    print_cycle_value(perf->compute_cycles);     tb_putchar(' ');
+    print_cycle_value(perf->output_dma_cycles);  tb_putchar(' ');
+    print_cycle_value(overhead);                 tb_putchar(' ');
+    print_cycle_value(perf->total_cycles);       tb_putchar('\n');
+}
+
+static void print_speedup(const char *name, uint64_t cpu_cycles,
+                          uint64_t npu_cycles)
+{
+    uint32_t scaled;
 
     tb_puts(name);
-    if ((denominator == 0u) ||
-        (denominator > 0xffffffffu) ||
-        (numerator > 0xffffffffu / 100u)) {
-        tb_puts("N/A");
+    if ((cpu_cycles >> 32) != 0u || (npu_cycles >> 32) != 0u ||
+        npu_cycles == 0u || cpu_cycles > 0x00418937u) {
+        tb_puts("n/a\n");
         return;
     }
 
-    ratio_x100 = ((uint32_t)numerator * 100u) / (uint32_t)denominator;
-    tb_print_dec((int)(ratio_x100 / 100u));
+    scaled = ((uint32_t)cpu_cycles * 1000u) / (uint32_t)npu_cycles;
+    tb_print_dec((int)(scaled / 1000u));
     tb_putchar('.');
-    tb_putchar((char)('0' + ((ratio_x100 / 10u) % 10u)));
-    tb_putchar((char)('0' + (ratio_x100 % 10u)));
-    tb_putchar('x');
+    tb_print_dec((int)((scaled / 100u) % 10u));
+    tb_print_dec((int)((scaled / 10u) % 10u));
+    tb_print_dec((int)(scaled % 10u));
+    tb_puts("x\n");
+}
+
+static void print_cpu_comparison(const npu_matmul_perf_t *perf)
+{
+    tb_puts("[CPU vs NPU] cpu_reference npu_compute npu_end_to_end:");
+    print_cycle_value(perf->cpu_reference_cycles); tb_putchar(' ');
+    print_cycle_value(perf->compute_cycles);       tb_putchar(' ');
+    print_cycle_value(perf->total_cycles);         tb_putchar('\n');
+    print_speedup("  compute-only speedup: ", perf->cpu_reference_cycles,
+                  perf->compute_cycles);
+    print_speedup("  end-to-end speedup: ", perf->cpu_reference_cycles,
+                  perf->total_cycles);
+}
+
+static void accumulate_perf(npu_matmul_perf_t *total,
+                            const npu_matmul_perf_t *sample)
+{
+    total->cpu_reference_cycles += sample->cpu_reference_cycles;
+    total->dma_a_cycles       += sample->dma_a_cycles;
+    total->dma_b_cycles       += sample->dma_b_cycles;
+    total->config_cycles      += sample->config_cycles;
+    total->load_weight_cycles += sample->load_weight_cycles;
+    total->compute_cycles     += sample->compute_cycles;
+    total->output_dma_cycles  += sample->output_dma_cycles;
+    total->total_cycles       += sample->total_cycles;
+}
+
+typedef enum {
+    PATTERN_ZERO,
+    PATTERN_ONE,
+    PATTERN_IDENTITY,
+    PATTERN_POSITIVE_RAMP,
+    PATTERN_SIGNED_RAMP,
+    PATTERN_IMPULSE,
+    PATTERN_RANDOM_SMALL
+} matrix_pattern_e;
+
+typedef struct {
+    uint8_t m;
+    uint8_t n;
+    uint8_t k;
+    uint8_t pattern;
+    uint32_t seed;
+} gemm_case_t;
+
+// 固定seed的xorshift32，使每次仿真以及不同编译器下生成相同矩阵。
+static uint32_t regression_prng(uint32_t *state)
+{
+    uint32_t value = *state;
+
+    if (value == 0u)
+        value = 0x6d2b79f5u;
+    value ^= value << 13;
+    value ^= value >> 17;
+    value ^= value << 5;
+    *state = value;
+    return value;
+}
+
+static int8_t pattern_value(matrix_pattern_e pattern,
+                            uint32_t row, uint32_t col,
+                            uint32_t *random_state,
+                            int is_matrix_b)
+{
+    uint32_t linear = row * NPU_ARRAY_DIM + col;
+
+    switch (pattern) {
+        case PATTERN_ZERO:
+            return 0;
+        case PATTERN_ONE:
+            return 1;
+        case PATTERN_IDENTITY:
+            return row == col ? 1 : 0;
+        case PATTERN_POSITIVE_RAMP:
+            return (int8_t)(1u + ((linear + (is_matrix_b ? 3u : 0u)) % 7u));
+        case PATTERN_SIGNED_RAMP:
+            return (int8_t)((int)((linear * 5u +
+                (is_matrix_b ? 2u : 0u)) %  9u) - 4);
+        case PATTERN_IMPULSE:
+            if (is_matrix_b)
+                return (row == 0u || col == 0u) ? (int8_t)(col + 1u) : 0;
+            return (row == 0u || col == 0u) ? (int8_t)(row + 1u) : 0;
+        case PATTERN_RANDOM_SMALL:
+        default:
+            return (int8_t)((int)(regression_prng(random_state) %  9u) - 4);
+    }
+}
+
+static void prepare_case(const gemm_case_t *test_case)
+{
+    uint32_t random_state = test_case->seed;
+
+    for (uint32_t i = 0; i < NPU_MAX_ELEMENTS; ++i) {
+        regression_a[i] = 0u;
+        regression_b[i] = 0u;
+        regression_c_readback[i] = (int)0x5a5a5a5a;
+        regression_c_reference[i] = 0;
+    }
+
+    for (uint32_t row = 0; row < test_case->m; ++row) {
+        for (uint32_t inner = 0; inner < test_case->k; ++inner) {
+            int8_t value = pattern_value((matrix_pattern_e)test_case->pattern,
+                                         row, inner, &random_state, 0);
+            regression_a[row * NPU_ARRAY_DIM + inner] = (uint8_t)value;
+        }
+    }
+
+    for (uint32_t inner = 0; inner < test_case->k; ++inner) {
+        for (uint32_t col = 0; col < test_case->n; ++col) {
+            int8_t value = pattern_value((matrix_pattern_e)test_case->pattern,
+                                         inner, col, &random_state, 1);
+            regression_b[inner * NPU_ARRAY_DIM + col] = (uint8_t)value;
+        }
+    }
+}
+
+static void print_case_header(uint32_t index, const gemm_case_t *test_case)
+{
+    tb_puts("[GEMM CASE] index M N K pattern seed:");
+    tb_print_dec((int)index);
+    tb_putchar(' ');
+    tb_print_dec((int)test_case->m);
+    tb_putchar(' ');
+    tb_print_dec((int)test_case->n);
+    tb_putchar(' ');
+    tb_print_dec((int)test_case->k);
+    tb_putchar(' ');
+    tb_print_dec((int)test_case->pattern);
+    tb_putchar(' ');
+    tb_print_hex(test_case->seed);
     tb_putchar('\n');
+}
+
+static int run_gemm_case(uint32_t index, const gemm_case_t *test_case,
+                         npu_matmul_perf_t *perf_o)
+{
+    uint32_t hardware_checksum;
+    uint32_t reference_checksum;
+    uint64_t cpu_start;
+    uint64_t cpu_cycles;
+    int status;
+
+    print_case_header(index, test_case);
+    prepare_case(test_case);
+
+    cpu_start = tb_read_mcycle();
+    reference_checksum = matmul_reference_matrix(
+        regression_a, regression_b, test_case->m, test_case->n, test_case->k,
+        regression_c_reference);
+    cpu_cycles = tb_read_mcycle() - cpu_start;
+
+    status = npu_matmul_ws(regression_a, regression_b,
+                           test_case->m, test_case->n, test_case->k,
+                           &hardware_checksum, regression_c_readback, perf_o);
+    if (status != NPU_MATMUL_OK) {
+        tb_puts("[FAIL] NPU command/DMA status:");
+        tb_print_dec(status);
+        tb_putchar('\n');
+        return -1;
+    }
+    perf_o->cpu_reference_cycles = cpu_cycles;
+
+    if (hardware_checksum != reference_checksum) {
+        tb_puts("[FAIL] checksum hardware/reference:");
+        tb_print_hex(hardware_checksum);
+        tb_putchar(' ');
+        tb_print_hex(reference_checksum);
+        tb_putchar('\n');
+        return -2;
+    }
+
+    // 比较完整的8-bank输出行，包括N之外本应为0的padding列。
+    for (uint32_t row = 0; row < test_case->m; ++row) {
+        for (uint32_t col = 0; col < NPU_ARRAY_DIM; ++col) {
+            uint32_t position = row * NPU_ARRAY_DIM + col;
+            if (regression_c_readback[position] !=
+                regression_c_reference[position]) {
+                tb_puts("[FAIL] row col hardware reference:");
+                tb_print_dec((int)row);
+                tb_putchar(' ');
+                tb_print_dec((int)col);
+                tb_putchar(' ');
+                tb_print_dec(regression_c_readback[position]);
+                tb_putchar(' ');
+                tb_print_dec(regression_c_reference[position]);
+                tb_putchar('\n');
+                return -3;
+            }
+        }
+    }
+
+    tb_puts("[PASS] checksum / end-to-end cycles:");
+    tb_print_hex(hardware_checksum);
+    tb_putchar(' ');
+    if (perf_o->total_cycles <= 0x7fffffffu)
+        tb_print_dec((int)perf_o->total_cycles);
+    else
+        tb_print_hex((uint32_t)perf_o->total_cycles);
+    tb_putchar('\n');
+    print_perf_breakdown("[PERF]", perf_o);
+    print_cpu_comparison(perf_o);
+    return 0;
 }
 
 int main(void)
 {
-    const uint32_t m = 3u;
-    const uint32_t n = 3u;
-    const uint32_t k = 5u;
-    uint32_t hardware_checksum;
-    uint32_t reference_checksum;
-    uint64_t cpu_reference_cycles;
-    uint64_t cpu_start;
+    // 前半部分覆盖边界尺寸和特殊数据；最后多个固定seed随机case同时
+    // 验证连续执行时clear、valid、C_SPM覆盖和DMA状态能否正确复位。
+    static const gemm_case_t cases[] = {
+        {1u, 1u, 1u, PATTERN_ZERO,          0x00000001u},
+        {1u, 1u, 1u, PATTERN_ONE,           0x00000002u},
+        {1u, 8u, 1u, PATTERN_POSITIVE_RAMP, 0x00000003u},
+        {8u, 1u, 1u, PATTERN_IMPULSE,       0x00000004u},
+        {1u, 1u, 8u, PATTERN_SIGNED_RAMP,   0x00000005u},
+        {3u, 3u, 5u, PATTERN_POSITIVE_RAMP, 0x00000006u},
+        {7u, 6u, 8u, PATTERN_SIGNED_RAMP,   0x00000007u},
+        {8u, 8u, 8u, PATTERN_ZERO,          0x00000008u},
+        {8u, 8u, 8u, PATTERN_ONE,           0x00000009u},
+        {8u, 8u, 8u, PATTERN_IDENTITY,      0x0000000au},
+        {2u, 7u, 3u, PATTERN_RANDOM_SMALL,  0x13579bdfu},
+        {6u, 2u, 7u, PATTERN_RANDOM_SMALL,  0x2468ace1u},
+        {5u, 5u, 5u, PATTERN_RANDOM_SMALL,  0xdeadbeefu},
+        {8u, 8u, 8u, PATTERN_RANDOM_SMALL,  0x31415926u},
+        {3u, 5u, 2u, PATTERN_RANDOM_SMALL,  0x27182818u},
+        {3u, 5u, 2u, PATTERN_RANDOM_SMALL,  0x27182818u}
+    };
     npu_matmul_perf_t npu_perf;
+    npu_matmul_perf_t total_perf;
+    uint64_t regression_start;
     int status;
 
     tb_puts("CV32E40X + DMA + NPU end-to-end test");
+
+    total_perf.dma_a_cycles       = 0u;
+    total_perf.cpu_reference_cycles = 0u;
+    total_perf.dma_b_cycles       = 0u;
+    total_perf.config_cycles      = 0u;
+    total_perf.load_weight_cycles = 0u;
+    total_perf.compute_cycles     = 0u;
+    total_perf.output_dma_cycles  = 0u;
+    total_perf.total_cycles       = 0u;
 
     status = dma_bidirectional_self_test();
     if (status != 0) {
@@ -437,67 +691,26 @@ int main(void)
     }
     tb_puts("DMA main-memory/SPM bidirectional self-test PASS");
 
-    status = npu_matmul_ws(matrix_a_spm_layout, matrix_b_spm_layout,
-                           m, n, k, &hardware_checksum,
-                           matrix_c_readback, &npu_perf);
-    if (status != NPU_MATMUL_OK) {
-        tb_puts("NPU matmul command sequence failed");
-        tb_print_dec(status);
-        tb_putchar('\n');
-        return 1;
-    }
-
-    cpu_start = tb_read_mcycle();
-    reference_checksum = matmul_reference_checksum(
-        matrix_a_spm_layout, matrix_b_spm_layout, m, n, k);
-    cpu_reference_cycles = tb_read_mcycle() - cpu_start;
-    matmul_reference_matrix(matrix_a_spm_layout, matrix_b_spm_layout,
-                            m, n, k, matrix_c_reference);
-
-    tb_puts("NPU result checksum:");
-    tb_print_dec((int)hardware_checksum);
-    tb_putchar('\n');
-    tb_puts("Reference checksum:");
-    tb_print_dec((int)reference_checksum);
-    tb_putchar('\n');
-
-    if (hardware_checksum != reference_checksum) {
-        tb_puts("NPU COMPUTE result mismatch");
-        return 2;
-    }
-
-    for (uint32_t row = 0; row < m; ++row) {
-        for (uint32_t col = 0; col < NPU_ARRAY_DIM; ++col) {
-            uint32_t index = row * NPU_ARRAY_DIM + col;
-            if (matrix_c_readback[index] != matrix_c_reference[index]) {
-                tb_puts("C_SPM result mismatch at row/column:");
-                tb_print_dec((int)row);
-                tb_putchar(' ');
-                tb_print_dec((int)col);
-                tb_putchar('\n');
-                tb_puts("C_SPM value / reference:");
-                tb_print_dec((int)matrix_c_readback[index]);
-                tb_putchar(' ');
-                tb_print_dec((int)matrix_c_reference[index]);
-                tb_putchar('\n');
-                return 4;
-            }
+    regression_start = tb_read_mcycle();
+    for (uint32_t case_index = 0;
+         case_index < sizeof(cases) / sizeof(cases[0]);
+         ++case_index) {
+        status = run_gemm_case(case_index, &cases[case_index], &npu_perf);
+        if (status != 0) {
+            tb_puts("GEMM regression stopped at case:");
+            tb_print_dec((int)case_index);
+            tb_putchar('\n');
+            return 10 + (int)case_index;
         }
+        accumulate_perf(&total_perf, &npu_perf);
     }
-    tb_puts("C_SPM full matrix result PASS");
 
-    tb_puts("Performance comparison (mcycle):");
-    print_cycles("CPU reference GEMM cycles:", cpu_reference_cycles);
-    print_cycles("NPU DMA cycles:", npu_perf.dma_cycles);
-    print_cycles("NPU CONFIG cycles:", npu_perf.config_cycles);
-    print_cycles("NPU LOAD_WEIGHT cycles:", npu_perf.load_weight_cycles);
-    print_cycles("NPU COMPUTE command cycles:", npu_perf.compute_cycles);
-    print_cycles("NPU output DMA cycles:", npu_perf.output_dma_cycles);
-    print_cycles("NPU end-to-end cycles:", npu_perf.total_cycles);
-    print_speedup("CPU/NPU compute-only speed ratio:",
-                  cpu_reference_cycles, npu_perf.compute_cycles);
-    print_speedup("CPU/NPU end-to-end speed ratio:",
-                  cpu_reference_cycles, npu_perf.total_cycles);
+    tb_puts("GEMM regression PASS case-count / cycles:");
+    tb_print_dec((int)(sizeof(cases) / sizeof(cases[0])));
+    tb_putchar(' ');
+    print_cycles("", tb_read_mcycle() - regression_start);
+    print_perf_breakdown("GEMM phase-cycle totals", &total_perf);
+    print_cpu_comparison(&total_perf);
 
     tb_puts("CV32E40X + DMA + NPU end-to-end test PASS");
     return 0;

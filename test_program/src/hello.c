@@ -8,7 +8,7 @@ int main(void)
     volatile int b = 22;
     // int answer = a + b;
     int x;
-
+  
     asm volatile(
         ".insn r CUSTOM_0, 1, 2, %[rd], %[rs1], %[rs2]"
         : [rd] "=r" (x)

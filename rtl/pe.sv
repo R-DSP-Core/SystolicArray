@@ -39,7 +39,7 @@ module pe import cv32e40x_pkg::*;
     // 无论何种模式，a_o = a_i，即原样输出
     output logic signed [INPUT_WIDTH - 1:0] a_o,
 
-    //
+    // 
     output logic signed [ACC_WIDTH - 1:0] b_o,
     output logic signed [ACC_WIDTH - 1:0] c_o
 
@@ -140,6 +140,6 @@ module pe import cv32e40x_pkg::*;
                 end
             end
         end
-    end
+    end 
 
 endmodule
