@@ -12,6 +12,32 @@ typedef signed char int8_t;
 #define DMA_STATUS     (*(volatile uint32_t *)(DMA_BASE + 0x10u))
 #define DMA_START      (*(volatile uint32_t *)(DMA_BASE + 0x14u))
 
+#define PERF_BASE       0x40000100u
+#define PERF_CTRL       (*(volatile uint32_t *)(PERF_BASE + 0x00u))
+#define PERF_STATUS     (*(volatile uint32_t *)(PERF_BASE + 0x04u))
+#define PERF_START      0x1u
+#define PERF_STOP       0x2u
+#define PERF_CLEAR      0x8u
+#define PERF_TASK_CYCLES   0x08u
+#define PERF_CTRL_CYCLES   0x10u
+#define PERF_ARRAY_CYCLES  0x18u
+#define PERF_DMA_CYCLES    0x20u
+#define PERF_RD_BYTES      0x28u
+#define PERF_WR_BYTES      0x30u
+#define PERF_AR_STALL      0x38u
+#define PERF_R_WAIT        0x40u
+#define PERF_R_BACKPRESS   0x48u
+#define PERF_AW_STALL      0x50u
+#define PERF_W_STALL       0x58u
+#define PERF_B_WAIT        0x60u
+#define PERF_B_BACKPRESS   0x68u
+#define PERF_SPM_REQ_STALL 0x70u
+#define PERF_SPM_RSP_WAIT  0x78u
+#define PERF_COMMANDS      0x80u
+#define PERF_RESPONSES     0x88u
+#define PERF_RESULT_WRITES 0x90u
+#define PERF_AXI_ERRORS    0x98u
+
 // 与rtl/dma.sv当前的status_reg编码保持一致。
 #define DMA_IDLE       0u
 #define DMA_BUSY       1u
@@ -56,6 +82,50 @@ typedef struct {
     uint64_t output_dma_cycles;
     uint64_t total_cycles;
 } npu_matmul_perf_t;
+
+typedef struct {
+    uint64_t task_cycles, controller_cycles, array_cycles, dma_cycles;
+    uint64_t read_bytes, write_bytes;
+    uint64_t ar_stall, r_wait, r_backpressure;
+    uint64_t aw_stall, w_stall, b_wait, b_backpressure;
+    uint64_t spm_req_stall, spm_rsp_wait;
+    uint64_t commands, responses, result_writes, axi_errors;
+    uint32_t status;
+} npu_hw_perf_t;
+
+static npu_hw_perf_t last_hw_perf;
+
+static uint64_t perf_read64(uint32_t offset)
+{
+    volatile uint32_t *reg = (volatile uint32_t *)(PERF_BASE + offset);
+    uint32_t low = reg[0];
+    uint32_t high = reg[1];
+    return ((uint64_t)high << 32) | low;
+}
+
+static void perf_capture(npu_hw_perf_t *p)
+{
+    p->status=PERF_STATUS;
+    p->task_cycles=perf_read64(PERF_TASK_CYCLES);
+    p->controller_cycles=perf_read64(PERF_CTRL_CYCLES);
+    p->array_cycles=perf_read64(PERF_ARRAY_CYCLES);
+    p->dma_cycles=perf_read64(PERF_DMA_CYCLES);
+    p->read_bytes=perf_read64(PERF_RD_BYTES);
+    p->write_bytes=perf_read64(PERF_WR_BYTES);
+    p->ar_stall=perf_read64(PERF_AR_STALL);
+    p->r_wait=perf_read64(PERF_R_WAIT);
+    p->r_backpressure=perf_read64(PERF_R_BACKPRESS);
+    p->aw_stall=perf_read64(PERF_AW_STALL);
+    p->w_stall=perf_read64(PERF_W_STALL);
+    p->b_wait=perf_read64(PERF_B_WAIT);
+    p->b_backpressure=perf_read64(PERF_B_BACKPRESS);
+    p->spm_req_stall=perf_read64(PERF_SPM_REQ_STALL);
+    p->spm_rsp_wait=perf_read64(PERF_SPM_RSP_WAIT);
+    p->commands=perf_read64(PERF_COMMANDS);
+    p->responses=perf_read64(PERF_RESPONSES);
+    p->result_writes=perf_read64(PERF_RESULT_WRITES);
+    p->axi_errors=perf_read64(PERF_AXI_ERRORS);
+}
 
 // 当前SPM有8个8-bit bank，因此一个矩阵逻辑行固定占8字节。
 // 不足8列的部分必须由软件补零，确保下一矩阵行从下一个SPM row开始。
@@ -317,6 +387,7 @@ static int npu_matmul_ws(const uint8_t *a_spm_layout,
     perf_o->compute_cycles     = 0u;
     perf_o->output_dma_cycles  = 0u;
     perf_o->total_cycles       = 0u;
+    PERF_CTRL = PERF_START;
     total_start = tb_read_mcycle();
 
     // 一个逻辑矩阵行固定占NPU_ARRAY_DIM字节，而不是只搬运有效列数。
@@ -369,6 +440,8 @@ static int npu_matmul_ws(const uint8_t *a_spm_layout,
     }
     perf_o->output_dma_cycles = tb_read_mcycle() - phase_start;
     perf_o->total_cycles = tb_read_mcycle() - total_start;
+    PERF_CTRL = PERF_STOP;
+    perf_capture(&last_hw_perf);
     return NPU_MATMUL_OK;
 }
 
@@ -452,6 +525,33 @@ static void print_cpu_comparison(const npu_matmul_perf_t *perf)
                   perf->compute_cycles);
     print_speedup("  end-to-end speedup: ", perf->cpu_reference_cycles,
                   perf->total_cycles);
+}
+
+static void print_hw_perf(const npu_hw_perf_t *p)
+{
+    tb_puts("[RTL PERF] task ctrl array dma rd_bytes wr_bytes:");
+    print_cycle_value(p->task_cycles); tb_putchar(' ');
+    print_cycle_value(p->controller_cycles); tb_putchar(' ');
+    print_cycle_value(p->array_cycles); tb_putchar(' ');
+    print_cycle_value(p->dma_cycles); tb_putchar(' ');
+    print_cycle_value(p->read_bytes); tb_putchar(' ');
+    print_cycle_value(p->write_bytes); tb_putchar('\n');
+    tb_puts("[RTL AXI] ar_stall r_wait r_bp aw_stall w_stall b_wait b_bp errors:");
+    print_cycle_value(p->ar_stall); tb_putchar(' ');
+    print_cycle_value(p->r_wait); tb_putchar(' ');
+    print_cycle_value(p->r_backpressure); tb_putchar(' ');
+    print_cycle_value(p->aw_stall); tb_putchar(' ');
+    print_cycle_value(p->w_stall); tb_putchar(' ');
+    print_cycle_value(p->b_wait); tb_putchar(' ');
+    print_cycle_value(p->b_backpressure); tb_putchar(' ');
+    print_cycle_value(p->axi_errors); tb_putchar('\n');
+    tb_puts("[RTL EVENTS] spm_req_stall spm_rsp_wait commands responses result_rows status:");
+    print_cycle_value(p->spm_req_stall); tb_putchar(' ');
+    print_cycle_value(p->spm_rsp_wait); tb_putchar(' ');
+    print_cycle_value(p->commands); tb_putchar(' ');
+    print_cycle_value(p->responses); tb_putchar(' ');
+    print_cycle_value(p->result_writes); tb_putchar(' ');
+    tb_print_hex(p->status); tb_putchar('\n');
 }
 
 static void accumulate_perf(npu_matmul_perf_t *total,
@@ -640,6 +740,7 @@ static int run_gemm_case(uint32_t index, const gemm_case_t *test_case,
         tb_print_hex((uint32_t)perf_o->total_cycles);
     tb_putchar('\n');
     print_perf_breakdown("[PERF]", perf_o);
+    print_hw_perf(&last_hw_perf);
     print_cpu_comparison(perf_o);
     return 0;
 }

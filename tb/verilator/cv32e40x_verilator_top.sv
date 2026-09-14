@@ -126,6 +126,7 @@ module cv32e40x_verilator_top (
   logic        npu_rsp_error;
 
   localparam logic [31:0] DMA_MMIO_BASE = 32'h4000_0000;
+  localparam logic [31:0] PERF_MMIO_BASE = 32'h4000_0100;
   localparam logic [31:0] A_SPM_BASE    = 32'h5000_0000;
   localparam logic [31:0] B_SPM_BASE    = 32'h5001_0000;
   localparam logic [31:0] C_SPM_BASE    = 32'h5002_0000;
@@ -148,7 +149,14 @@ module cv32e40x_verilator_top (
   cv32e40x_if_c_obi #(
     .REQ_TYPE(obi_data_req_t), .RESP_TYPE(obi_data_resp_t)
   ) dma_cfg_if();
+  cv32e40x_if_c_obi #(
+    .REQ_TYPE(obi_data_req_t), .RESP_TYPE(obi_data_resp_t)
+  ) perf_cfg_if();
   axi4_lite_if dma_cfg_axi_if (
+    .aclk     (clk_i),
+    .areset_n (rst_ni)
+  );
+  axi4_lite_if perf_cfg_axi_if (
     .aclk     (clk_i),
     .areset_n (rst_ni)
   );
@@ -157,8 +165,8 @@ module cv32e40x_verilator_top (
     .areset_n (rst_ni)
   );
 
-  cpu_data_router #(
-    .DMA_MMIO_BASE_ADDR(DMA_MMIO_BASE)
+  npu_mmio_router #(
+    .DMA_BASE(DMA_MMIO_BASE), .PERF_BASE(PERF_MMIO_BASE)
   ) cpu_data_router_i (
     .clk(clk_i), .rst_n(rst_ni),
     .cpu_req_i(core_data_req), .cpu_gnt_o(core_data_gnt),
@@ -168,7 +176,8 @@ module cv32e40x_verilator_top (
     .cpu_dbg_i(core_data_dbg), .cpu_atop_i(core_data_atop),
     .cpu_rvalid_o(core_data_rvalid), .cpu_rdata_o(core_data_rdata),
     .cpu_err_o(core_data_err), .cpu_exokay_o(core_data_exokay),
-    .m_cpu_mem_if(cpu_mem_if.master), .m_dma_cfg_if(dma_cfg_if.master)
+    .m_cpu_mem_if(cpu_mem_if.master), .m_dma_cfg_if(dma_cfg_if.master),
+    .m_perf_cfg_if(perf_cfg_if.master)
   );
 
   obi_to_axi4_lite dma_cfg_bridge_i (
@@ -176,6 +185,12 @@ module cv32e40x_verilator_top (
     .rst_n          (rst_ni),
     .s_obi_if       (dma_cfg_if.slave),
     .m_axi4_lite_if (dma_cfg_axi_if.master)
+  );
+  obi_to_axi4_lite perf_cfg_bridge_i (
+    .clk            (clk_i),
+    .rst_n          (rst_ni),
+    .s_obi_if       (perf_cfg_if.slave),
+    .m_axi4_lite_if (perf_cfg_axi_if.master)
   );
 
   logic dma_spm_valid, dma_spm_ready, dma_spm_we;
@@ -272,6 +287,7 @@ module cv32e40x_verilator_top (
   logic [7:0] a_spm_rdata [0:7];
   logic [7:0] b_spm_rdata [0:7];
   logic systolic_controller_busy;
+  logic perf_spm_rsp_pending;
   logic a_adapter_valid, a_adapter_ready;
   logic b_adapter_valid, b_adapter_ready;
   logic c_adapter_valid, c_adapter_ready;
@@ -512,6 +528,39 @@ module cv32e40x_verilator_top (
     else if (|c_result_wen)
       c_result_waddr <= c_result_waddr + 1'b1;
   end
+
+  // Passive event taps for the software-controlled performance monitor.
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni)
+      perf_spm_rsp_pending <= 1'b0;
+    else begin
+      if (dma_spm_valid && dma_spm_ready && !dma_spm_we)
+        perf_spm_rsp_pending <= 1'b1;
+      if (dma_spm_rsp_valid && dma_spm_rsp_ready)
+        perf_spm_rsp_pending <= 1'b0;
+    end
+  end
+
+  npu_perf_counter perf_counter_i (
+    .clk(clk_i), .rst_n(rst_ni), .s_axi4_lite_if(perf_cfg_axi_if.slave),
+    .npu_controller_busy_i(systolic_controller_busy), .array_en_i(array_en),
+    .npu_cmd_fire_i(npu_cmd_valid && npu_cmd_ready),
+    .npu_rsp_fire_i(npu_rsp_valid && npu_rsp_ready), .npu_rsp_error_i(npu_rsp_error),
+    .dma_busy_i(dma_mem_axi_if.arvalid || dma_mem_axi_if.rready ||
+                dma_mem_axi_if.awvalid || dma_mem_axi_if.wvalid ||
+                dma_mem_axi_if.bready || dma_spm_valid || perf_spm_rsp_pending),
+    .dma_arvalid_i(dma_mem_axi_if.arvalid), .dma_arready_i(dma_mem_axi_if.arready),
+    .dma_arsize_i(dma_mem_axi_if.arsize), .dma_rvalid_i(dma_mem_axi_if.rvalid),
+    .dma_rready_i(dma_mem_axi_if.rready), .dma_rlast_i(dma_mem_axi_if.rlast),
+    .dma_rresp_i(dma_mem_axi_if.rresp), .dma_awvalid_i(dma_mem_axi_if.awvalid),
+    .dma_awready_i(dma_mem_axi_if.awready), .dma_wvalid_i(dma_mem_axi_if.wvalid),
+    .dma_wready_i(dma_mem_axi_if.wready), .dma_wstrb_i(dma_mem_axi_if.wstrb),
+    .dma_wlast_i(dma_mem_axi_if.wlast), .dma_bvalid_i(dma_mem_axi_if.bvalid),
+    .dma_bready_i(dma_mem_axi_if.bready), .dma_bresp_i(dma_mem_axi_if.bresp),
+    .spm_req_valid_i(dma_spm_valid), .spm_req_ready_i(dma_spm_ready),
+    .spm_rsp_pending_i(perf_spm_rsp_pending), .spm_rsp_valid_i(dma_spm_rsp_valid),
+    .spm_rsp_ready_i(dma_spm_rsp_ready), .c_result_write_i(|c_result_wen)
+  );
 
   // 当前不支持XIF压缩指令。
   assign xif.compressed_ready = 1'b0;

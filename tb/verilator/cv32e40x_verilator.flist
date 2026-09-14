@@ -46,8 +46,10 @@ rtl/cv32e40x_pma.sv
 rtl/cv32e40x_pc_target.sv
 rtl/cv32e40x_wpt.sv
 rtl/cpu_data_router.sv
+rtl/npu_mmio_router.sv
 rtl/obi_to_axi4_lite.sv
 rtl/dma.sv
+rtl/npu_perf_counter.sv
 rtl/spm_write_router.sv
 rtl/spm_adapter.sv
 rtl/scratchpad.sv

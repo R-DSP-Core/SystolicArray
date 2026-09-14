@@ -15,6 +15,13 @@ MEM_GNT_STALL_PCT ?= 40
 NPU_RANDOM_SEEDS ?= 1 2 3735928559 305419896
 NPU_REGRESSION_TIMEOUT ?= 1500000
 
+# npu_full runs a 16-case regression and prints a detailed RTL performance
+# snapshot for every case.  Give the generic run-program target the same
+# timeout budget as npu-regression when this firmware is selected.
+ifeq ($(PROGRAM),npu_full)
+PROGRAM_SIM_ARGS := +timeout_cycles=$(NPU_REGRESSION_TIMEOUT)
+endif
+
 VERILATOR_FLAGS := \
 	--cc \
 	--exe $(CPP_DRIVER) \
@@ -64,7 +71,7 @@ program:
 	$(MAKE) -C $(PROGRAM_DIR) PROGRAM=$(PROGRAM) all
 
 run-program: build program
-	cd $(ROOT_DIR) && $(BUILD_DIR)/V$(TOP) +firmware=$(PROGRAM_HEX) $(SIM_ARGS)
+	cd $(ROOT_DIR) && $(BUILD_DIR)/V$(TOP) +firmware=$(PROGRAM_HEX) $(PROGRAM_SIM_ARGS) $(SIM_ARGS)
 
 trace-program: VERILATOR_FLAGS += --trace
 trace-program: build program

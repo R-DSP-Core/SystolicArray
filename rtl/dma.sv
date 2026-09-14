@@ -49,13 +49,13 @@ module dma import cv32e40x_pkg::*;
     output logic [31:0] spm_req_addr,
     output logic spm_req_we,
     output logic [31:0] spm_req_wdata,
+    input logic spm_req_ready,
 
     // 响应握手
     output logic spm_rsp_ready,
     input logic [31:0] spm_rsp_rdata,
-    input logic spm_rsp_valid,
+    input logic spm_rsp_valid
 
-    input logic spm_req_ready
 );
     // 4个DMA状态
     localparam logic [31:0] DMA_STATUS_IDLE  = 32'd0;
@@ -224,6 +224,13 @@ module dma import cv32e40x_pkg::*;
 
     // 当前传输的burst数
     logic [3:0] remain_bursts;
+
+    // 剩余字节数寄存器
+    logic [31:0] remain_mem_bytes;
+
+    logic fifo_empty;
+    logic fifo_full;
+
     assign s_axi4_lite_if.arready = s_axi4_lite_if.rvalid? 1'b0:1'b1;
     // 读MMIO寄存器逻辑
     always_ff @(posedge clk, negedge rst_n) begin
@@ -304,8 +311,6 @@ module dma import cv32e40x_pkg::*;
     logic enq_fire;
     logic deq_fire;
 
-    logic fifo_empty;
-    logic fifo_full;
 
     assign fifo_empty = (counter == '0);
     assign fifo_full  = (counter == DEPTH_COUNT);
@@ -330,8 +335,6 @@ module dma import cv32e40x_pkg::*;
 
     // 当前地址离4KB边界的字节数
     logic [12:0] bytes_to_4k;
-    // 剩余字节数寄存器
-    logic [31:0] remain_mem_bytes;
     assign bytes_to_4k = 13'h1000 - {1'b0, current_mem_addr[11:0]};
     // DMA读主存中间寄存器更新逻辑
     always_ff @(posedge clk, negedge rst_n) begin
@@ -343,16 +346,6 @@ module dma import cv32e40x_pkg::*;
             beats_per_burst <= '0;
             remain_mem_bytes <= '0;
         end else begin
-            // // 读SPM
-            // if(spm_rsp_valid && spm_rsp_ready) begin
-            //     dma_buffer[wr_ptr] <= spm_rsp_rdata;
-            //     wr_ptr <= ptr_next(wr_ptr);
-            // end
-
-            // // 写SPM
-            // if(spm_req_valid && spm_req_ready && spm_req_we) begin
-
-            // end
             unique case(spm_state)
                 WRITE_SPM_ACTIVE: begin
                     // 写SPM请求握手成功，数据出队
