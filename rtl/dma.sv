@@ -1,26 +1,3 @@
-typedef enum logic [2:0] {
-    MEM_IDLE,
-    READ_MEM_ADDR,
-    READ_MEM_DATA,
-
-    WRITE_MEM_ADDR,
-    WRITE_MEM_DATA,
-    WRITE_MEM_RESP,
-
-    MEM_FAIL
-
-} mem_access_state_t;
-
-typedef enum logic [2:0]{
-    SPM_IDLE,
-    WRITE_SPM_ACTIVE,
-
-    READ_SPM_REQ,
-    READ_SPM_WAIT,
-
-    SPM_FAIL
-
-} spm_access_state_t;
 
 // npu的DMA模块
 module dma import cv32e40x_pkg::*;
@@ -46,8 +23,13 @@ module dma import cv32e40x_pkg::*;
 
     // master接口，连接SPM，用于从SPM读写数据
     output logic spm_req_valid,
+
+    // 尽管SPM容量较小，为了参数传递的方便仍然用32位地址，在后续实际访问SPM被裁剪成对应位宽的地址
     output logic [31:0] spm_req_addr,
+    output logic [2:0] spm_row_shift,
     output logic spm_req_we,
+
+    // 一次写32位数据
     output logic [31:0] spm_req_wdata,
     input logic spm_req_ready,
 
@@ -80,7 +62,7 @@ module dma import cv32e40x_pkg::*;
     assign m_axi4_full_if.arburst = 2'b01;
     // assign m_axi4_full_if.awlen   = MAX_BEATS_PER_BURST - 1;
 
-    logic [31:0] src_reg,dst_reg,len_reg,dir_reg,status_reg;
+    logic [31:0] src_reg,dst_reg,len_reg,dir_reg,status_reg, shift_reg;
 
     // 写地址和写数据寄存器
     logic [31:0] dma_wdata, dma_waddr;
@@ -128,6 +110,7 @@ module dma import cv32e40x_pkg::*;
             // start寄存器没有必要存在，因为start是一个事件，通过组合逻辑检测即可，不需要寄存
             // start_reg <= '0;
             dir_reg <= '0;
+            shift_reg <= '0;
         end
         else begin
 
@@ -212,6 +195,18 @@ module dma import cv32e40x_pkg::*;
                         else begin
                             s_axi4_lite_if.bresp <= 2'b10;
                         end 
+                    end
+                    // 移位量寄存器，用于将行数据移位写入SPM
+                    5'h18:begin 
+                        if(dma_idle) begin
+                            shift_reg <= dma_wdata;
+                            // OKAY
+                            s_axi4_lite_if.bresp <= 2'b00;
+                        end
+                        else begin
+                            // SLVERR
+                            s_axi4_lite_if.bresp <= 2'b10;
+                        end
                     end
                     default: begin
                         // DECERR
@@ -311,7 +306,6 @@ module dma import cv32e40x_pkg::*;
     logic enq_fire;
     logic deq_fire;
 
-
     assign fifo_empty = (counter == '0);
     assign fifo_full  = (counter == DEPTH_COUNT);
 
@@ -358,6 +352,8 @@ module dma import cv32e40x_pkg::*;
                         dma_buffer[wr_ptr] <= spm_rsp_rdata;
                         wr_ptr <= ptr_next(wr_ptr);
                     end
+                end
+                default:begin
                 end
             endcase
 
@@ -588,7 +584,6 @@ module dma import cv32e40x_pkg::*;
             READ_SPM_REQ:begin
                 if(spm_accept)
                     next_spm_state = READ_SPM_WAIT;
-
             end
             READ_SPM_WAIT:begin
                 if(spm_rsp_valid && spm_rsp_ready) begin
@@ -612,17 +607,15 @@ module dma import cv32e40x_pkg::*;
         spm_req_we = '0;
         spm_req_wdata = '0;
         spm_rsp_ready = '0;
-
+        spm_row_shift = '0;
         unique case(spm_state)
-            // SPM_IDLE:begin
-
-            // end
             WRITE_SPM_ACTIVE:begin
                 // FIFO非空情况下，DMA发起握手
                 if(!fifo_empty && remain_spm_reg != 0) begin
                     spm_req_valid = 1'b1;
                     spm_req_we = 1'b1;
                     spm_req_addr = current_spm_addr;
+                    spm_row_shift = shift_reg[2:0];
                     spm_req_wdata = dma_buffer[rd_ptr];
                 end
             end
@@ -636,6 +629,7 @@ module dma import cv32e40x_pkg::*;
             READ_SPM_WAIT:begin
                 // 请求被adapter接收后才进入WAIT。响应可能被adapter保持，
                 // 因而ready必须在WAIT状态拉高，不能只在REQ状态打一拍。
+                // 目前的DMA只支持读响应，写数据暂时不需要响应，master也不需要处理写数据响应
                 spm_rsp_ready = !fifo_full;
             end
             default:begin

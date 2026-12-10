@@ -1,0 +1,3 @@
+-f tb/verilator/cv32e40x_verilator.flist
+tb/verilator/axi4_dma_protocol_checker.sv
+tb/verilator/cv32e40x_axi_vip_top.sv

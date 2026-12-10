@@ -5,53 +5,49 @@
 module scratchpad import cv32e40x_pkg::*;
 #(
     // bank参数
-    parameter int BANK_NUM = DIM,
-    parameter int BANK_DEPTH = 256,
-    parameter int DATA_WIDTH = 8
+    parameter int DATA_WIDTH = 8,
+    parameter int unsigned DEPTH_ROWS = BANK_DEPTH
  )
 (
     input logic clk,
     input logic rst_n,
 
     // 写端口
-    input logic [BANK_NUM - 1:0] wen,
-    input logic [$clog2(BANK_DEPTH) - 1:0] waddr,
+    // bank0在最右边
+    input logic [BANK_NUM - 1:0] bank_wen,
+    input logic [$clog2(DEPTH_ROWS) - 1:0] row_waddr [0:BANK_NUM-1],
     input logic [DATA_WIDTH - 1:0] wdata [0:BANK_NUM-1],
 
     // 读端口
-    input logic [BANK_NUM - 1:0] ren,
-    input logic [$clog2(BANK_DEPTH)-1:0] raddr,
+    input logic [BANK_NUM - 1:0] bank_ren,
+    input logic [$clog2(DEPTH_ROWS)-1:0] row_raddr [0:BANK_NUM-1],
     output logic [DATA_WIDTH - 1:0] rdata [0:BANK_NUM-1]
 );
 
     // banked SPM
-    logic [DATA_WIDTH-1:0] mem [0:BANK_NUM-1][0:BANK_DEPTH-1];
+    logic [DATA_WIDTH-1:0] mem [0:BANK_NUM-1][0:DEPTH_ROWS-1];
 
     // 写SPM
     always_ff @(posedge clk) begin
-        for (int i = 0; i < BANK_NUM; i++) begin
-            if(wen[i])
-                mem[i][waddr] <= wdata[i];
+        for (int bank = 0; bank < BANK_NUM; bank++) begin
+            if(bank_wen[bank])
+                mem[bank][row_waddr[bank]] <= wdata[bank];
         end
     end
 
     // 读SPM
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            // rvalid <= '0;
-
-            for (int i = 0; i < BANK_NUM; i++) begin
-                rdata[i] <= '0;
+            for (int bank = 0; bank < BANK_NUM; bank++) begin
+                rdata[bank] <= '0;
             end
         end else begin
-            // rvalid <= ren;
-
-            for (int i = 0; i < BANK_NUM; i++) begin
-                if (ren[i]) begin
-                    if (wen[i] && waddr == raddr)
-                        rdata[i] <= wdata[i];
+            for (int bank = 0; bank < BANK_NUM; bank++) begin
+                if (bank_ren[bank]) begin
+                    if (bank_wen[bank] && row_waddr[bank] == row_raddr[bank])
+                        rdata[bank] <= wdata[bank];
                     else
-                        rdata[i] <= mem[i][raddr];
+                        rdata[bank] <= mem[bank][row_raddr[bank]];
                 end
             end
         end

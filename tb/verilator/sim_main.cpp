@@ -22,8 +22,9 @@
 
 namespace {
 
-constexpr uint32_t kMemoryBytes = 64u * 1024u;
-constexpr uint32_t kMemoryWords = kMemoryBytes / 4u;
+// External simulation memory: preserve the original low address map and add
+// space for scaled network tensors/model constants. Bus timing is unchanged.
+
 constexpr uint32_t kUartAddress = 0x10000000u;
 constexpr uint32_t kTohostAddress = 0x10000004u;
 constexpr uint64_t kDefaultTimeoutCycles = 200000u;
@@ -75,12 +76,23 @@ uint64_t unsigned_argument(int argc, char **argv, const std::string &prefix,
     return static_cast<uint64_t>(value);
 }
 
+uint32_t simulation_memory_bytes(int argc, char **argv) {
+    const auto mib = unsigned_argument(argc, argv, "+memory_mib=", 2);
+    // MMIO starts at 0x10000000.
+    if (mib < 1 || mib > 256) {
+        std::cerr << "+memory_mib must be between 1 and 256\n";
+        std::exit(2);
+    }
+    return static_cast<uint32_t>(mib << 20);
+}
+
 class Simulator {
   public:
     Simulator(int argc, char **argv)
         : context_(std::make_unique<VerilatedContext>()),
           top_(std::make_unique<Vcv32e40x_verilator_top>(context_.get())),
-          memory_(kMemoryWords, kNop) {
+          memory_bytes_(simulation_memory_bytes(argc, argv)),
+          memory_(memory_bytes_ / 4u, kNop) {
         context_->commandArgs(argc, argv);
         timeout_cycles_ = unsigned_argument(argc, argv, "+timeout_cycles=",
                                             kDefaultTimeoutCycles);
@@ -90,6 +102,7 @@ class Simulator {
             unsigned_argument(argc, argv, "+mem_gnt_stall_pct=", 0u));
         random_state_ = static_cast<uint32_t>(
             unsigned_argument(argc, argv, "+mem_seed=", 1u));
+        dma_read_latency_ = unsigned_argument(argc, argv, "+dma_read_latency=", 1u);
         dma_axi_debug_ = has_argument(argc, argv, "+dma_axi_debug");
         if (max_response_latency_ == 0u || gnt_stall_percent_ > 99u) {
             std::cerr << "+mem_max_latency must be >= 1 and "
@@ -144,7 +157,7 @@ class Simulator {
                 return false;
             }
             if (index == memory_.size()) {
-                std::cerr << "Firmware exceeds 64 KiB memory\n";
+                std::cerr << "Firmware exceeds simulation memory\n";
                 return false;
             }
             memory_[index++] = static_cast<uint32_t>(word);
@@ -154,6 +167,47 @@ class Simulator {
             return false;
         }
         std::cout << "Loading firmware: " << path << '\n';
+        return true;
+    }
+
+    bool load_binary(const std::string &path, uint64_t address) {
+        std::ifstream input(path, std::ios::binary | std::ios::ate);
+        const auto length = input.tellg();
+        if (length <= 0 || address > memory_bytes_ || address % 4 ||
+            static_cast<uint64_t>(length) > memory_bytes_ - address) {
+            std::cerr << "Invalid binary RAM image: " << path << '\n';
+            return false;
+        }
+        input.seekg(0);
+        std::array<unsigned char, 65536> buffer;
+        while (input) {
+            input.read(reinterpret_cast<char *>(buffer.data()), buffer.size());
+            for (std::streamsize i = 0; i < input.gcount(); ++i, ++address) {
+                auto &word = memory_[address / 4];
+                const unsigned shift = 8 * (address % 4);
+                word = (word & ~(0xffu << shift)) | (uint32_t(buffer[i]) << shift);
+            }
+        }
+        return input.eof() && !input.bad();
+    }
+
+    // Optional post-run RAM snapshot for host-side tensor validation. It does
+    // not add firmware instructions or simulation cycles to the measurement.
+    bool dump_memory(const std::string &path, uint64_t offset, uint64_t length) const {
+        if (offset > memory_bytes_ || length > memory_bytes_ - offset || (offset | length) % 4) return false;
+        std::ofstream output(path, std::ios::binary);
+        for (uint64_t i = offset / 4; i < (offset + length) / 4; ++i) {
+            uint32_t word = memory_[i];
+            const char bytes[4] = {static_cast<char>(word),
+                                  static_cast<char>(word >> 8),
+                                  static_cast<char>(word >> 16),
+                                  static_cast<char>(word >> 24)};
+            output.write(bytes, sizeof(bytes));
+        }
+        if (!output) {
+            std::cerr << "Unable to write RAM snapshot: " << path << '\n';
+            return false;
+        }
         return true;
     }
 
@@ -280,25 +334,22 @@ class Simulator {
         top_->dma_bresp_i = dma_bresp_;
         top_->dma_bvalid_i = dma_bvalid_;
 
-        top_->dma_arready_i = !dma_read_active_;
-        top_->dma_rid_i = dma_read_id_;
-        top_->dma_rvalid_i = dma_read_active_;
-        top_->dma_rdata_i =
-            dma_read_addr_ < kMemoryBytes
-                ? memory_[dma_read_addr_ >> 2]
-                : 0u;
-        top_->dma_rresp_i =
-            (!dma_read_protocol_error_ && dma_read_addr_ < kMemoryBytes &&
-             (dma_read_addr_ & 3u) == 0u)
-                ? 0u
-                : 2u;
-        top_->dma_rlast_i = dma_read_active_ && dma_read_beats_left_ == 1u;
+        top_->dma_arready_i = dma_reads_.size() < 8u;
+        const bool available = !dma_reads_.empty() && dma_reads_.front().due <= cycle_count_;
+        top_->dma_rvalid_i = available;
+        top_->dma_rid_i = available ? dma_reads_.front().id : 0u;
+        const uint32_t addr = available ? dma_reads_.front().addr : 0u;
+        const bool valid_addr = addr <= memory_bytes_ - 8u && (addr & 7u) == 0u;
+        top_->dma_rdata_i = available && valid_addr
+            ? uint64_t(memory_[addr >> 2]) | (uint64_t(memory_[(addr >> 2) + 1u]) << 32) : 0u;
+        top_->dma_rresp_i = available && (!valid_addr || dma_reads_.front().error) ? 2u : 0u;
+        top_->dma_rlast_i = available && dma_reads_.front().beats_left == 1u;
     }
 
     void handle_dma_axi_handshakes(bool aw_fire, uint8_t awid,
                                    uint32_t awaddr, uint8_t awlen,
                                    uint8_t awsize, uint8_t awburst,
-                                   bool w_fire, uint32_t wdata,
+                                   bool w_fire, uint64_t wdata,
                                    uint8_t wstrb, bool wlast,
                                    bool b_fire, bool ar_fire, uint8_t arid,
                                    uint32_t araddr, uint8_t arlen,
@@ -314,8 +365,8 @@ class Simulator {
             dma_write_addr_ = awaddr;
             dma_write_beats_left_ = static_cast<uint16_t>(awlen) + 1u;
             dma_write_id_ = awid;
-            dma_bresp_ = (awsize == 2u && awburst == 1u &&
-                          (awaddr & 3u) == 0u)
+            dma_bresp_ = (awsize == 3u && awburst == 1u &&
+                          (awaddr & 7u) == 0u)
                              ? 0u
                              : 2u;
         }
@@ -326,12 +377,13 @@ class Simulator {
                 wlast != expected_last) {
                 dma_bresp_ = 2u;
             }
-            if (dma_write_active_ && dma_write_addr_ < kMemoryBytes) {
-                uint32_t &word = memory_[dma_write_addr_ >> 2];
-                for (unsigned byte = 0; byte < 4; ++byte) {
+            if (dma_write_active_ && dma_write_addr_ <= memory_bytes_ - 8u) {
+                for (unsigned byte = 0; byte < 8; ++byte) {
                     if ((wstrb >> byte) & 1u) {
-                        const uint32_t mask = 0xffu << (byte * 8u);
-                        word = (word & ~mask) | (wdata & mask);
+                        uint32_t &word = memory_[(dma_write_addr_ + byte) >> 2];
+                        const unsigned shift = ((dma_write_addr_ + byte) & 3u) * 8u;
+                        const uint32_t mask = 0xffu << shift;
+                        word = (word & ~mask) | (uint32_t((wdata >> (byte * 8u)) & 0xffu) << shift);
                     }
                 }
             } else {
@@ -340,7 +392,7 @@ class Simulator {
             if (dma_write_beats_left_ != 0u) {
                 --dma_write_beats_left_;
             }
-            dma_write_addr_ += 4u;
+            dma_write_addr_ += 8u;
             if (expected_last) {
                 dma_write_active_ = false;
                 dma_bvalid_ = true;
@@ -356,32 +408,21 @@ class Simulator {
             dma_bresp_ = 0u;
         }
 
+        // 先处理旧响应，再追加本拍AR，保证同ID顺序及同周期收发正确。
+        if (r_fire) {
+            auto &read = dma_reads_.front();
+            --read.beats_left;
+            read.addr += 8u;
+            if (read.beats_left == 0u) dma_reads_.pop_front();
+        }
         if (ar_fire) {
             if (dma_axi_debug_) {
                 std::cout << "[DMA AXI] AR addr=0x" << std::hex << araddr
-                          << " len=" << std::dec << (static_cast<unsigned>(arlen) + 1u)
-                          << '\n';
+                          << " len=" << std::dec << (unsigned(arlen) + 1u) << '\n';
             }
-            dma_read_active_ = true;
-            dma_read_addr_ = araddr;
-            dma_read_beats_left_ = static_cast<uint16_t>(arlen) + 1u;
-            dma_read_id_ = arid;
-            dma_read_protocol_error_ =
-                arsize != 2u || arburst != 1u || (araddr & 3u) != 0u;
-        }
-
-        if (r_fire) {
-            if (dma_read_beats_left_ != 0u) {
-                --dma_read_beats_left_;
-            }
-            dma_read_addr_ += 4u;
-            if (dma_read_beats_left_ == 0u) {
-                dma_read_active_ = false;
-                dma_read_protocol_error_ = false;
-                if (dma_axi_debug_) {
-                    std::cout << "[DMA AXI] RLAST\n";
-                }
-            }
+            dma_reads_.push_back({araddr, uint16_t(unsigned(arlen) + 1u), arid,
+                arsize != 3u || arburst != 1u || (araddr & 7u) != 0u,
+                cycle_count_ + dma_read_latency_});
         }
     }
 
@@ -399,8 +440,8 @@ class Simulator {
         BusResponse response;
         response.valid = request;
         response.error = request &&
-                         (address >= kMemoryBytes || (address & 3u) != 0u);
-        response.data = address < kMemoryBytes ? memory_[address >> 2] : kNop;
+                         (address >= memory_bytes_ || (address & 3u) != 0u);
+        response.data = address < memory_bytes_ ? memory_[address >> 2] : kNop;
         return response;
     }
 
@@ -409,8 +450,8 @@ class Simulator {
         BusResponse response;
         response.valid = request;
         const bool mmio = address == kUartAddress || address == kTohostAddress;
-        response.error = request && address >= kMemoryBytes && !mmio;
-        if (request && !write && address < kMemoryBytes) {
+        response.error = request && address >= memory_bytes_ && !mmio;
+        if (request && !write && address < memory_bytes_) {
             response.data = memory_[address >> 2];
         }
         return response;
@@ -422,7 +463,7 @@ class Simulator {
             return;
         }
 
-        if (address < kMemoryBytes) {
+        if (address < memory_bytes_) {
             uint32_t &word = memory_[address >> 2];
             for (unsigned byte = 0; byte < 4; ++byte) {
                 if ((byte_enable >> byte) & 1u) {
@@ -505,7 +546,7 @@ class Simulator {
         const uint8_t dma_awsize = top_->dma_awsize_o;
         const uint8_t dma_awburst = top_->dma_awburst_o;
         const bool dma_w_fire = top_->dma_wvalid_o && top_->dma_wready_i;
-        const uint32_t dma_wdata = top_->dma_wdata_o;
+        const uint64_t dma_wdata = top_->dma_wdata_o;
         const uint8_t dma_wstrb = top_->dma_wstrb_o;
         const bool dma_wlast = top_->dma_wlast_o;
         const bool dma_b_fire = top_->dma_bvalid_i && top_->dma_bready_o;
@@ -550,6 +591,7 @@ class Simulator {
 
     std::unique_ptr<VerilatedContext> context_;
     std::unique_ptr<Vcv32e40x_verilator_top> top_;
+    const uint32_t memory_bytes_;
     std::vector<uint32_t> memory_;
     static constexpr std::size_t kMaxPendingResponses = 32u;
     std::deque<PendingResponse> instr_pending_;
@@ -562,11 +604,15 @@ class Simulator {
     uint8_t dma_write_id_ = 0;
     bool dma_bvalid_ = false;
     uint8_t dma_bresp_ = 0;
-    bool dma_read_active_ = false;
-    uint32_t dma_read_addr_ = 0;
-    uint16_t dma_read_beats_left_ = 0;
-    uint8_t dma_read_id_ = 0;
-    bool dma_read_protocol_error_ = false;
+    struct DmaRead {
+        uint32_t addr;
+        uint16_t beats_left;
+        uint8_t id;
+        bool error;
+        uint64_t due;
+    };
+    std::deque<DmaRead> dma_reads_;
+    uint64_t dma_read_latency_ = 1;
     uint64_t cycle_count_ = 0;
     uint64_t timeout_cycles_ = kDefaultTimeoutCycles;
     uint32_t max_response_latency_ = 1u;
@@ -586,16 +632,29 @@ int main(int argc, char **argv) {
     Simulator simulator(argc, argv);
 
     const std::string firmware = argument_value(argc, argv, "+firmware=");
-    if (firmware.empty()) {
+    const auto binary = argument_value(argc, argv, "+firmware_bin=");
+    if (!binary.empty()) {
+        if (!firmware.empty() || !simulator.load_binary(binary, 0)) return 1;
+    } else if (firmware.empty()) {
         simulator.load_builtin_smoke_test();
     } else if (!simulator.load_firmware(firmware)) {
         return 1;
     }
+
+    const auto overlay = argument_value(argc, argv, "+input_bin=");
+    if (!overlay.empty() && !simulator.load_binary(overlay, unsigned_argument(argc, argv, "+input_addr=", 0))) return 1;
 
     if (has_argument(argc, argv, "+trace") &&
         !simulator.enable_trace("build/verilator/cv32e40x_verilator_top.vcd")) {
         return 1;
     }
 
-    return simulator.run();
+    const int result = simulator.run();
+    const std::string memory_dump = argument_value(argc, argv, "+memory_dump=");
+    if (!memory_dump.empty() && !simulator.dump_memory(memory_dump,
+            unsigned_argument(argc, argv, "+dump_offset=", 0),
+            unsigned_argument(argc, argv, "+dump_bytes=", simulation_memory_bytes(argc, argv)))) {
+        return 1;
+    }
+    return result;
 }

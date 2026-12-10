@@ -12,3 +12,7 @@
 *.log
 *.swp
 *~
+
+__pycache__/
+*.pyc
+/synthesis/lib/*.lib

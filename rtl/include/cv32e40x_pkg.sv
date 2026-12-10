@@ -507,6 +507,9 @@ parameter DCSR_PRV_BIT_HIGH    = 1;
 parameter DCSR_PRV_BIT_LOW     = 0;
 
 
+// Architectural integer register width, shared by the core and NPU commands.
+parameter int unsigned XLEN = 32;
+
 // misa
 parameter logic [1:0] MXL = 2'd1; // M-XLEN: XLEN in M-Mode for RV32
 
@@ -1677,5 +1680,54 @@ typedef struct packed {
   typedef enum logic {OUTPUT_STATIONARY, WEIGHT_STATIONARY} dataflow_e;
   typedef enum logic {PROPAGATE, COMPUTE} prop_mode_e;
   parameter DIM = 8;
+
+  // Shared NPU scratchpad geometry. DATA_WIDTH remains local to each memory
+  // and adapter because A/B hold INT8 elements while ACC holds INT32 elements.
+  parameter int unsigned BANK_NUM = DIM;
+  parameter int unsigned BANK_DEPTH = 256;
+
+  // CUSTOM_0/funct3=0，funct7与调度器命令编码一致。
+  localparam logic [2:0] CMD_NPU_ADDR   = 3'd0, CMD_NPU_SIZE = 3'd1,
+                         CMD_NPU_SUBMIT = 3'd2, CMD_NPU_WAIT = 3'd3,
+                         CMD_DMA_ADDR   = 3'd4, CMD_DMA_SIZE = 3'd5,
+                         CMD_DMA_SUBMIT = 3'd6, CMD_DMA_WAIT = 3'd7;
+
+  // DMA描述符：主存地址完整保留；SPM使用独立1MiB空间内的字节偏移。
+  typedef struct packed {
+      logic [31:0] mem_addr;
+      logic [19:0] spm_addr;
+      logic [15:0] row_bytes;  // 每行字节数，非空任务要求8字节对齐
+      logic [15:0] rows;       // 搬运行数；任一维度为0表示空任务
+      logic [31:0] stride;    // 主存相邻行起始地址的字节间隔
+      logic dir;             // 0：主存到SPM；1：SPM到主存
+      logic transposed;      // 每个任务从第0行开始，逐行循环移位
+  } dma_task_t;
+
+  typedef enum logic [2:0] {
+      MEM_IDLE,
+      READ_MEM_ADDR,
+      READ_MEM_DATA,
+
+      WRITE_MEM_ADDR,
+      WRITE_MEM_DATA,
+      WRITE_MEM_RESP,
+
+      WRITE_MEM_FAIL,
+      READ_MEM_FAIL
+
+  } mem_access_state_t;
+  // 旧MMIO DMA仍使用统一错误状态，保留原编码兼容。
+  localparam mem_access_state_t MEM_FAIL = WRITE_MEM_FAIL;
+
+  typedef enum logic [2:0]{
+      SPM_IDLE,
+      WRITE_SPM_ACTIVE,
+
+      READ_SPM_REQ,
+      READ_SPM_WAIT,
+
+      SPM_FAIL
+
+  } spm_access_state_t;
 
 endpackage

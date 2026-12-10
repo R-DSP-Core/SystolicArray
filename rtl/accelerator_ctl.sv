@@ -4,11 +4,11 @@
 // CV32E40X XIF -> systolic controller 命令前端
 //
 // 本模块只负责“CPU/XIF协议”和“自定义指令译码”，不负责脉动阵列的逐周期
-// 控制。译码后的命令通过 npu_cmd_* 交给 systolic_controller：
+// 控制。译码后的命令通过 npu_cmd_* 交给 systolic_scheduler：
 //
 //   CV32E40X XIF
 //       -> accelerator_ctl（本模块：issue/commit/result）
-//       -> systolic_controller（cmd/rsp、SPM与阵列控制）
+//       -> systolic_scheduler（cmd/rsp、SPM与阵列控制）
 //
 // 当前一次只允许一条XIF指令在途，符合第一版顺序、阻塞式控制器的目标。
 //==============================================================================
@@ -24,14 +24,14 @@ module accelerator_ctl import cv32e40x_pkg::*;
   cv32e40x_if_xif.coproc_mem_result sa_mem_result,
   cv32e40x_if_xif.coproc_result     sa_result,
 
-  // 译码后送往 systolic_controller 的顺序命令接口。
+  // 译码后送往 systolic_scheduler 的顺序命令接口。
   output logic        npu_cmd_valid_o,
   input  logic        npu_cmd_ready_i,
   output logic [2:0]  npu_cmd_opcode_o,
   output logic [31:0] npu_cmd_arg0_o,
   output logic [31:0] npu_cmd_arg1_o,
 
-  // systolic_controller 的命令完成响应。
+  // systolic_scheduler 的命令完成响应。
   input  logic        npu_rsp_valid_i,
   output logic        npu_rsp_ready_o,
   input  logic [31:0] npu_rsp_data_i,
@@ -47,24 +47,11 @@ module accelerator_ctl import cv32e40x_pkg::*;
   //
   // NPU命令统一使用 opcode=CUSTOM_0、funct3=0，funct7选择具体命令：
   //
-  //   funct7=0  CONFIG       rs1=M维运行长度（A_SPM行数），rs2=模式标志
-  //   funct7=1  LOAD_WEIGHT  rs1=B_SPM起始row，rs2=row数量
-  //   funct7=2  COMPUTE      rs1=A_SPM起始row，rs2=C_SPM起始row
-  //   funct7=3  WAIT         rs1/rs2保留
-  //
-  // funct3=1、funct7=2的旧custom-add暂时保留，以免破坏已有hello程序。
+  //   funct7=0..3：NPU_ADDR / NPU_SIZE / NPU_SUBMIT / NPU_WAIT
+  //   funct7=4..7：DMA_ADDR / DMA_SIZE / DMA_SUBMIT / DMA_WAIT
+  // funct3=1、funct7=2保留旧custom-add。
   localparam logic [6:0] CUSTOM_0_OPCODE = 7'h0b;
-  localparam logic [2:0] NPU_FUNCT3       = 3'd0;
-
-  localparam logic [6:0] NPU_FUNCT7_CONFIG      = 7'd0;
-  localparam logic [6:0] NPU_FUNCT7_LOAD_WEIGHT = 7'd1;
-  localparam logic [6:0] NPU_FUNCT7_COMPUTE     = 7'd2;
-  localparam logic [6:0] NPU_FUNCT7_WAIT        = 7'd3;
-
-  localparam logic [2:0] CMD_CONFIG      = 3'd0;
-  localparam logic [2:0] CMD_LOAD_WEIGHT = 3'd1;
-  localparam logic [2:0] CMD_COMPUTE     = 3'd2;
-  localparam logic [2:0] CMD_WAIT        = 3'd3;
+  localparam logic [2:0] NPU_FUNCT3 = 3'd0;
 
   localparam logic [2:0] LEGACY_ADD_FUNCT3 = 3'd1;
   localparam logic [6:0] LEGACY_ADD_FUNCT7 = 7'd2;
@@ -103,30 +90,15 @@ module accelerator_ctl import cv32e40x_pkg::*;
   always_comb begin
     decoded_npu_command    = 1'b0;
     decoded_legacy_add     = 1'b0;
-    decoded_command_opcode = CMD_CONFIG;
+    decoded_command_opcode = CMD_NPU_ADDR;
 
     if ((sa_issue.issue_req.instr[6:0] == CUSTOM_0_OPCODE) &&
         (sa_issue.issue_req.instr[14:12] == NPU_FUNCT3)) begin
-      unique case (sa_issue.issue_req.instr[31:25])
-        NPU_FUNCT7_CONFIG: begin
-          decoded_npu_command    = 1'b1;
-          decoded_command_opcode = CMD_CONFIG;
-        end
-        NPU_FUNCT7_LOAD_WEIGHT: begin
-          decoded_npu_command    = 1'b1;
-          decoded_command_opcode = CMD_LOAD_WEIGHT;
-        end
-        NPU_FUNCT7_COMPUTE: begin
-          decoded_npu_command    = 1'b1;
-          decoded_command_opcode = CMD_COMPUTE;
-        end
-        NPU_FUNCT7_WAIT: begin
-          decoded_npu_command    = 1'b1;
-          decoded_command_opcode = CMD_WAIT;
-        end
-        default: begin
-        end
-      endcase
+      // 仅接受0..7；内部3位编码由全局包统一定义。
+      if (sa_issue.issue_req.instr[31:28] == 4'b0) begin
+        decoded_npu_command = 1'b1;
+        decoded_command_opcode = sa_issue.issue_req.instr[27:25];
+      end
     end
 
     decoded_legacy_add =
@@ -169,7 +141,7 @@ module accelerator_ctl import cv32e40x_pkg::*;
   assign npu_rsp_ready_o = (state_q == XIF_WAIT_NPU_RESPONSE);
   assign response_handshake = npu_rsp_valid_i && npu_rsp_ready_o;
 
-  // 当前NPU命令不通过XIF memory通道访存；矩阵搬运由独立DMA完成。
+  // 当前NPU命令不通过XIF memory通道访存；矩阵搬运由scheduler描述符接口驱动独立DMA完成。
   assign sa_mem.mem_valid = 1'b0;
   assign sa_mem.mem_req   = '0;
 
@@ -206,7 +178,7 @@ module accelerator_ctl import cv32e40x_pkg::*;
       state_q           <= XIF_IDLE;
       instruction_id_q  <= '0;
       destination_q     <= '0;
-      command_opcode_q  <= CMD_CONFIG;
+      command_opcode_q  <= CMD_NPU_ADDR;
       operand_a_q       <= '0;
       operand_b_q       <= '0;
       result_q          <= '0;

@@ -7,7 +7,9 @@ module spm_write_router #(
     parameter logic [31:0] A_SPM_BASE = 32'h5000_0000,
     parameter logic [31:0] B_SPM_BASE = 32'h5001_0000,
     parameter logic [31:0] C_SPM_BASE = 32'h5002_0000,
-    parameter int unsigned SPM_SIZE_BYTES = 2048
+    parameter int unsigned DMA_DATA_WIDTH = 32,
+    parameter int unsigned SPM_SIZE_BYTES = 2048,
+    parameter int unsigned B_SPM_SIZE_BYTES = SPM_SIZE_BYTES
 )(
     input  logic        clk,
     input  logic        rst_n,
@@ -15,40 +17,40 @@ module spm_write_router #(
     input  logic        dma_valid_i,
     input  logic [31:0] dma_addr_i,
     input  logic        dma_we_i,
-    input  logic [31:0] dma_wdata_i,
+    input  logic [DMA_DATA_WIDTH-1:0] dma_wdata_i,
     output logic        dma_ready_o,
 
     input  logic        dma_rsp_ready_i,
     output logic        dma_rsp_valid_o,
-    output logic [31:0] dma_rsp_rdata_o,
+    output logic [DMA_DATA_WIDTH-1:0] dma_rsp_rdata_o,
     output logic        invalid_addr_o,
 
     output logic        a_valid_o,
     output logic [31:0] a_addr_o,
     output logic        a_we_o,
-    output logic [31:0] a_wdata_o,
+    output logic [DMA_DATA_WIDTH-1:0] a_wdata_o,
     input  logic        a_ready_i,
     output logic        a_rsp_ready_o,
     input  logic        a_rsp_valid_i,
-    input  logic [31:0] a_rsp_rdata_i,
+    input  logic [DMA_DATA_WIDTH-1:0] a_rsp_rdata_i,
 
     output logic        b_valid_o,
     output logic [31:0] b_addr_o,
     output logic        b_we_o,
-    output logic [31:0] b_wdata_o,
+    output logic [DMA_DATA_WIDTH-1:0] b_wdata_o,
     input  logic        b_ready_i,
     output logic        b_rsp_ready_o,
     input  logic        b_rsp_valid_i,
-    input  logic [31:0] b_rsp_rdata_i,
+    input  logic [DMA_DATA_WIDTH-1:0] b_rsp_rdata_i,
 
     output logic        c_valid_o,
     output logic [31:0] c_addr_o,
     output logic        c_we_o,
-    output logic [31:0] c_wdata_o,
+    output logic [DMA_DATA_WIDTH-1:0] c_wdata_o,
     input  logic        c_ready_i,
     output logic        c_rsp_ready_o,
     input  logic        c_rsp_valid_i,
-    input  logic [31:0] c_rsp_rdata_i
+    input  logic [DMA_DATA_WIDTH-1:0] c_rsp_rdata_i
 );
     typedef enum logic [1:0] {
         SPM_OWNER_NONE,
@@ -66,7 +68,7 @@ module spm_write_router #(
     assign a_hit = (dma_addr_i >= A_SPM_BASE) &&
                    (dma_addr_i < A_SPM_BASE + SPM_SIZE_BYTES);
     assign b_hit = (dma_addr_i >= B_SPM_BASE) &&
-                   (dma_addr_i < B_SPM_BASE + SPM_SIZE_BYTES);
+                   (dma_addr_i < B_SPM_BASE + B_SPM_SIZE_BYTES);
     assign c_hit = (dma_addr_i >= C_SPM_BASE) &&
                    (dma_addr_i < C_SPM_BASE + (4 * SPM_SIZE_BYTES));
     assign request_fire  = dma_valid_i && dma_ready_o;
@@ -158,9 +160,9 @@ module spm_write_router #(
         assert (SPM_SIZE_BYTES > 0)
             else $error("SPM_SIZE_BYTES must be non-zero");
         assert ((A_SPM_BASE + SPM_SIZE_BYTES <= B_SPM_BASE) ||
-                (B_SPM_BASE + SPM_SIZE_BYTES <= A_SPM_BASE))
+                (B_SPM_BASE + B_SPM_SIZE_BYTES <= A_SPM_BASE))
             else $error("A_SPM and B_SPM address regions overlap");
-        assert ((B_SPM_BASE + SPM_SIZE_BYTES <= C_SPM_BASE) ||
+        assert ((B_SPM_BASE + B_SPM_SIZE_BYTES <= C_SPM_BASE) ||
                 (C_SPM_BASE + 4 * SPM_SIZE_BYTES <= B_SPM_BASE))
             else $error("B_SPM and C_SPM address regions overlap");
     end

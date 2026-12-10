@@ -1,0 +1,52 @@
+{
+  "conv1": {
+    "layer": 1,
+    "k": 25,
+    "n": 6,
+    "padded_k": 32,
+    "bias_bytes": 32,
+    "bias_sha256": "03bea3497839b80a5abcf039db6ce17db8dca5d804d8972f331f844b73b9708e",
+    "bytes": 256,
+    "sha256": "1204b4bbcd55773da19464de68dcc17d1e5ee6d24647eb54d6ed829cbbf6eaad"
+  },
+  "conv2": {
+    "layer": 2,
+    "k": 150,
+    "n": 16,
+    "padded_k": 152,
+    "bias_bytes": 64,
+    "bias_sha256": "a7d4b441c8d82c0c61dc0a7b3e798a935a3350462ca3ffcca2c83a8ef097194e",
+    "bytes": 2432,
+    "sha256": "6ed7193d4b5773ebab82f130a3650689e7e5487a111c5a1339d3abfcfa9c9475"
+  },
+  "fc1": {
+    "layer": 3,
+    "k": 256,
+    "n": 120,
+    "padded_k": 256,
+    "bias_bytes": 480,
+    "bias_sha256": "8f3bcfaf9f2f1661a998ed282ad984aafe7f05b9c65e460ee6bc64588d8ab885",
+    "bytes": 30720,
+    "sha256": "90f1a008834c7842f61d07f447ac32e70080f5574843361619bd80b281ba1eea"
+  },
+  "fc2": {
+    "layer": 4,
+    "k": 120,
+    "n": 84,
+    "padded_k": 120,
+    "bias_bytes": 352,
+    "bias_sha256": "58db0b2686c92e1cfabbd9f161a6eaf24499bd2e6bf63038fed7d22cc7dc239a",
+    "bytes": 10560,
+    "sha256": "fd7299d632c97984bac08f7650316bf520a3ca7527841bfb2d6b2ed9c29c4ddc"
+  },
+  "fc3": {
+    "layer": 5,
+    "k": 84,
+    "n": 10,
+    "padded_k": 88,
+    "bias_bytes": 64,
+    "bias_sha256": "60b3d47e382fe276905fed7c122c672ad62649b1687dcfe80766eae3adbce072",
+    "bytes": 1408,
+    "sha256": "d24968005fc397aa84aed7e814dd8f7b86417424d41370254853a4c09548988a"
+  }
+}

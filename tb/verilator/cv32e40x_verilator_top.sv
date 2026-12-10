@@ -1,15 +1,14 @@
 // Copyright 2026
 // SPDX-License-Identifier: Apache-2.0 WITH SHL-2.1
 
-// Thin structural wrapper for Verilator.
-//
-// cv32e40x_core cannot be used directly as a Verilator top because its XIF
-// ports are SystemVerilog interfaces.  This module terminates the disabled
-// XIF interface and exposes every ordinary core signal as a plain top-level
-// port.  All simulation behavior (clock/reset, OBI memory, UART and tohost)
-// lives in sim_main.cpp.
+// CPU/NPU integration for Verilator. XIF is enabled and connected below.
+// Clock/reset, external OBI/AXI memory, UART and tohost are in sim_main.cpp.
+// V7：scheduler经描述符握手驱动64位2D DMA；SPM适配器访问INT8/INT32 bank。
+// 计算及ACC忙状态保护现有共享读口，跨任务地址依赖由软件管理。
 
-module cv32e40x_verilator_top (
+module cv32e40x_verilator_top #(
+  parameter int unsigned B_SPM_DEPTH = 4096
+) (
   input  logic        clk_i,
   input  logic        rst_ni,
   input  logic        scan_cg_en_i,
@@ -54,8 +53,8 @@ module cv32e40x_verilator_top (
   output logic        dma_awvalid_o,
   input  logic        dma_awready_i,
 
-  output logic [31:0] dma_wdata_o,
-  output logic [3:0]  dma_wstrb_o,
+  output logic [63:0] dma_wdata_o,
+  output logic [7:0]  dma_wstrb_o,
   output logic        dma_wlast_o,
   output logic        dma_wvalid_o,
   input  logic        dma_wready_i,
@@ -74,7 +73,7 @@ module cv32e40x_verilator_top (
   input  logic        dma_arready_i,
 
   input  logic [7:0]  dma_rid_i,
-  input  logic [31:0] dma_rdata_i,
+  input  logic [63:0] dma_rdata_i,
   input  logic [1:0]  dma_rresp_i,
   input  logic        dma_rlast_i,
   input  logic        dma_rvalid_i,
@@ -127,10 +126,9 @@ module cv32e40x_verilator_top (
 
   localparam logic [31:0] DMA_MMIO_BASE = 32'h4000_0000;
   localparam logic [31:0] PERF_MMIO_BASE = 32'h4000_0100;
-  localparam logic [31:0] A_SPM_BASE    = 32'h5000_0000;
-  localparam logic [31:0] B_SPM_BASE    = 32'h5001_0000;
-  localparam logic [31:0] C_SPM_BASE    = 32'h5002_0000;
-  localparam int unsigned SPM_DEPTH     = 256;
+  localparam logic [31:0] A_SPM_BASE    = 32'h0000_0000;
+  localparam logic [31:0] B_SPM_BASE    = 32'h0001_0000;
+  localparam logic [31:0] C_SPM_BASE    = 32'h0002_0000;
 
   // 核的原始data_*先进入地址router；顶层公开的data_*现在代表CPU和DMA
   // 仲裁后的统一主存端口，仍由sim_main.cpp中的内存模型响应。
@@ -160,7 +158,7 @@ module cv32e40x_verilator_top (
     .aclk     (clk_i),
     .areset_n (rst_ni)
   );
-  axi4_full_if dma_mem_axi_if (
+  axi4_full_if #(.DATA_WIDTH(64)) dma_mem_axi_if (
     .aclk     (clk_i),
     .areset_n (rst_ni)
   );
@@ -193,15 +191,33 @@ module cv32e40x_verilator_top (
     .m_axi4_lite_if (perf_cfg_axi_if.master)
   );
 
+  // 旧DMA MMIO窗口停用；软件必须使用XIF描述符指令。
+  assign dma_cfg_axi_if.awready=1'b0;
+  assign dma_cfg_axi_if.wready=1'b0;
+  assign dma_cfg_axi_if.bvalid=1'b0;
+  assign dma_cfg_axi_if.bresp=2'b00;
+  assign dma_cfg_axi_if.arready=1'b0;
+  assign dma_cfg_axi_if.rvalid=1'b0;
+  assign dma_cfg_axi_if.rresp=2'b00;
+  assign dma_cfg_axi_if.rdata='0;
+
   logic dma_spm_valid, dma_spm_ready, dma_spm_we;
-  logic [31:0] dma_spm_addr, dma_spm_wdata;
+  logic [31:0] dma_spm_addr;
+  logic [63:0] dma_spm_wdata;
+  dma_task_t dma_task;
+  logic dma_task_valid, dma_task_ready, dma_scheduler_busy;
+  logic [1:0] dma_status;
+  // Single DMA broadcasts the shift; router valid selects the target adapter.
+  logic [2:0] dma_spm_row_shift;
   logic dma_spm_rsp_ready, dma_spm_rsp_valid;
-  logic [31:0] dma_spm_rsp_rdata;
+  logic [63:0] dma_spm_rsp_rdata;
 
   dma dma_i (
     .clk(clk_i), .rst_n(rst_ni),
-    .s_axi4_lite_if(dma_cfg_axi_if.slave),
+    .dma_regs(dma_task), .dma_task_valid(dma_task_valid),
+    .dma_task_ready(dma_task_ready), .status(dma_status),
     .m_axi4_full_if(dma_mem_axi_if.master),
+    .spm_row_shift(dma_spm_row_shift),
     .spm_req_valid(dma_spm_valid), .spm_req_addr(dma_spm_addr),
     .spm_req_we(dma_spm_we), .spm_req_wdata(dma_spm_wdata),
     .spm_req_ready(dma_spm_ready),
@@ -261,31 +277,34 @@ module cv32e40x_verilator_top (
   assign dma_mem_axi_if.rvalid = dma_rvalid_i;
   assign dma_rready_o = dma_mem_axi_if.rready;
 
-  // DMA请求按地址分发到A/B SPM。adapter负责32bit与4个8bit bank之间
-  // 的拆分/拼接，并为同步读数据生成响应valid。
+  // DMA每拍访问A/B的8个INT8 bank，或C的2个INT32 bank。
   logic a_dma_valid, a_dma_ready, b_dma_valid, b_dma_ready;
   logic c_dma_valid, c_dma_ready;
   logic a_dma_we, b_dma_we, c_dma_we;
-  logic [31:0] a_dma_addr, a_dma_wdata, b_dma_addr, b_dma_wdata;
-  logic [31:0] c_dma_addr, c_dma_wdata;
+  logic [31:0] a_dma_addr, b_dma_addr, c_dma_addr;
+  logic [63:0] a_dma_wdata, b_dma_wdata, c_dma_wdata;
   logic a_dma_rsp_ready, a_dma_rsp_valid;
   logic b_dma_rsp_ready, b_dma_rsp_valid;
   logic c_dma_rsp_ready, c_dma_rsp_valid;
-  logic [31:0] a_dma_rsp_rdata, b_dma_rsp_rdata, c_dma_rsp_rdata;
+  logic [63:0] a_dma_rsp_rdata, b_dma_rsp_rdata, c_dma_rsp_rdata;
   logic unused_bad_spm_addr;
-  logic [7:0] a_spm_wen, b_spm_wen;
-  logic [$clog2(SPM_DEPTH)-1:0] a_spm_waddr, b_spm_waddr;
-  logic [7:0] a_spm_wdata [0:7];
-  logic [7:0] b_spm_wdata [0:7];
+  logic [BANK_NUM-1:0] a_spm_wen, b_spm_wen;
+  logic [$clog2(BANK_DEPTH)-1:0] a_spm_waddr [0:BANK_NUM-1];
+  logic [$clog2(B_SPM_DEPTH)-1:0] b_spm_waddr [0:BANK_NUM-1];
+  logic [7:0] a_spm_wdata [0:BANK_NUM-1];
+  logic [7:0] b_spm_wdata [0:BANK_NUM-1];
 
-  logic [7:0] a_dma_ren, b_dma_ren;
-  logic [$clog2(SPM_DEPTH)-1:0] a_dma_raddr, b_dma_raddr;
-  logic [7:0] a_ctrl_ren, b_ctrl_ren;
-  logic [$clog2(SPM_DEPTH)-1:0] a_ctrl_raddr, b_ctrl_raddr;
-  logic [7:0] a_spm_ren, b_spm_ren;
-  logic [$clog2(SPM_DEPTH)-1:0] a_spm_raddr, b_spm_raddr;
-  logic [7:0] a_spm_rdata [0:7];
-  logic [7:0] b_spm_rdata [0:7];
+  logic [BANK_NUM-1:0] a_dma_ren, b_dma_ren;
+  logic [$clog2(BANK_DEPTH)-1:0] a_dma_raddr [0:BANK_NUM-1];
+  logic [$clog2(B_SPM_DEPTH)-1:0] b_dma_raddr [0:BANK_NUM-1];
+  logic [BANK_NUM-1:0] a_ctrl_ren, b_ctrl_ren;
+  logic [$clog2(BANK_DEPTH)-1:0] a_ctrl_raddr [0:BANK_NUM-1];
+  logic [$clog2(B_SPM_DEPTH)-1:0] b_ctrl_raddr [0:BANK_NUM-1];
+  logic [BANK_NUM-1:0] a_spm_ren, b_spm_ren;
+  logic [$clog2(BANK_DEPTH)-1:0] a_spm_raddr [0:BANK_NUM-1];
+  logic [$clog2(B_SPM_DEPTH)-1:0] b_spm_raddr [0:BANK_NUM-1];
+  logic [7:0] a_spm_rdata [0:BANK_NUM-1];
+  logic signed [7:0] b_spm_rdata [0:BANK_NUM-1];
   logic systolic_controller_busy;
   logic perf_spm_rsp_pending;
   logic a_adapter_valid, a_adapter_ready;
@@ -293,9 +312,11 @@ module cv32e40x_verilator_top (
   logic c_adapter_valid, c_adapter_ready;
 
   spm_write_router #(
+    .DMA_DATA_WIDTH(64),
     .A_SPM_BASE(A_SPM_BASE), .B_SPM_BASE(B_SPM_BASE),
     .C_SPM_BASE(C_SPM_BASE),
-    .SPM_SIZE_BYTES(8 * SPM_DEPTH)
+    .SPM_SIZE_BYTES(BANK_NUM * BANK_DEPTH),
+    .B_SPM_SIZE_BYTES(BANK_NUM * B_SPM_DEPTH)
   ) spm_write_router_i (
     .clk(clk_i), .rst_n(rst_ni),
     .dma_valid_i(dma_spm_valid), .dma_addr_i(dma_spm_addr),
@@ -326,25 +347,27 @@ module cv32e40x_verilator_top (
   assign b_adapter_valid = b_dma_valid && (b_dma_we || !systolic_controller_busy);
   assign b_dma_ready = b_adapter_ready && (b_dma_we || !systolic_controller_busy);
 
-  spm_adapter #(.BANK_NUM(8), .BANK_DEPTH(SPM_DEPTH), .DATA_WIDTH(8))
+  spm_adapter #(.DATA_WIDTH(8), .DMA_DATA_WIDTH(64))
       a_spm_adapter_i (
     .clk(clk_i), .rst_n(rst_ni),
+    .spm_row_shift(dma_spm_row_shift),
     .spm_req_valid(a_adapter_valid), .spm_req_addr(a_dma_addr),
     .spm_req_we(a_dma_we), .spm_req_wdata(a_dma_wdata),
     .spm_req_ready(a_adapter_ready), .spm_rsp_ready(a_dma_rsp_ready),
     .spm_rsp_valid(a_dma_rsp_valid), .spm_rsp_rdata(a_dma_rsp_rdata),
-    .wen(a_spm_wen), .waddr(a_spm_waddr), .wdata(a_spm_wdata),
-    .ren(a_dma_ren), .raddr(a_dma_raddr), .rdata(a_spm_rdata)
+    .bank_wen(a_spm_wen), .row_waddr(a_spm_waddr), .wdata(a_spm_wdata),
+    .bank_ren(a_dma_ren), .bank_raddr(a_dma_raddr), .rdata(a_spm_rdata)
   );
-  spm_adapter #(.BANK_NUM(8), .BANK_DEPTH(SPM_DEPTH), .DATA_WIDTH(8))
+  spm_adapter #(.DATA_WIDTH(8), .DEPTH_ROWS(B_SPM_DEPTH), .DMA_DATA_WIDTH(64))
       b_spm_adapter_i (
     .clk(clk_i), .rst_n(rst_ni),
+    .spm_row_shift(dma_spm_row_shift),
     .spm_req_valid(b_adapter_valid), .spm_req_addr(b_dma_addr),
     .spm_req_we(b_dma_we), .spm_req_wdata(b_dma_wdata),
     .spm_req_ready(b_adapter_ready), .spm_rsp_ready(b_dma_rsp_ready),
     .spm_rsp_valid(b_dma_rsp_valid), .spm_rsp_rdata(b_dma_rsp_rdata),
-    .wen(b_spm_wen), .waddr(b_spm_waddr), .wdata(b_spm_wdata),
-    .ren(b_dma_ren), .raddr(b_dma_raddr), .rdata(b_spm_rdata)
+    .bank_wen(b_spm_wen), .row_waddr(b_spm_waddr), .wdata(b_spm_wdata),
+    .bank_ren(b_dma_ren), .bank_raddr(b_dma_raddr), .rdata(b_spm_rdata)
   );
 
   // controller工作期间独占SPM读口；DMA读请求会在adapter处看到
@@ -365,64 +388,122 @@ module cv32e40x_verilator_top (
     end
   end
 
-  scratchpad #(.BANK_NUM(8), .BANK_DEPTH(SPM_DEPTH), .DATA_WIDTH(8)) a_spm_i (
+  // SRAM宏版保持相同端口和周期语义；默认仍可选择原寄存器模型。
+`ifdef NPU_SPM_SRAM
+  scratchpad_sram_tsmc28
+`else
+  scratchpad
+`endif
+  #(.DATA_WIDTH(8)) a_spm_i (
     .clk(clk_i), .rst_n(rst_ni),
-    .wen(a_spm_wen), .waddr(a_spm_waddr), .wdata(a_spm_wdata),
-    .ren(a_spm_ren), .raddr(a_spm_raddr), .rdata(a_spm_rdata)
+    .bank_wen(a_spm_wen), .row_waddr(a_spm_waddr), .wdata(a_spm_wdata),
+    .bank_ren(a_spm_ren), .row_raddr(a_spm_raddr), .rdata(a_spm_rdata)
   );
-  scratchpad #(.BANK_NUM(8), .BANK_DEPTH(SPM_DEPTH), .DATA_WIDTH(8)) b_spm_i (
+  // SRAM宏版保持相同端口和周期语义；默认仍可选择原寄存器模型。
+`ifdef NPU_SPM_SRAM
+  scratchpad_sram_tsmc28
+`else
+  scratchpad
+`endif
+  #(.DATA_WIDTH(8), .DEPTH_ROWS(B_SPM_DEPTH)) b_spm_i (
     .clk(clk_i), .rst_n(rst_ni),
-    .wen(b_spm_wen), .waddr(b_spm_waddr), .wdata(b_spm_wdata),
-    .ren(b_spm_ren), .raddr(b_spm_raddr), .rdata(b_spm_rdata)
+    .bank_wen(b_spm_wen), .row_waddr(b_spm_waddr), .wdata(b_spm_wdata),
+    .bank_ren(b_spm_ren), .row_raddr(b_spm_raddr), .rdata(b_spm_rdata)
   );
 
   // C_SPM：每个bank保存一个32位累加结果；线性地址中的word低3位
   // 选择列bank，其余位选择row。
-  logic [7:0] c_dma_wen, c_dma_ren;
-  logic [$clog2(SPM_DEPTH)-1:0] c_dma_waddr, c_dma_raddr;
-  logic [31:0] c_dma_bank_wdata [0:7];
-  logic [31:0] c_spm_rdata [0:7];
-  logic [7:0] c_result_wen;
-  logic [$clog2(SPM_DEPTH)-1:0] c_result_waddr;
-  logic [31:0] c_result_wdata [0:7];
-  logic [7:0] c_spm_wen;
-  logic [$clog2(SPM_DEPTH)-1:0] c_spm_waddr;
-  logic [31:0] c_spm_wdata [0:7];
+  logic [BANK_NUM-1:0] c_dma_wen, c_dma_ren;
+  logic [$clog2(BANK_DEPTH)-1:0] c_dma_waddr [0:BANK_NUM-1], c_dma_raddr [0:BANK_NUM-1];
+  logic [BANK_NUM-1:0] c_acc_ren, c_spm_ren;
+  logic [$clog2(BANK_DEPTH)-1:0] c_acc_raddr [0:BANK_NUM-1], c_spm_raddr [0:BANK_NUM-1];
+  logic [31:0] c_dma_bank_wdata [0:BANK_NUM-1];
+  logic [31:0] c_spm_rdata [0:BANK_NUM-1];
+  logic [BANK_NUM-1:0] c_result_wen;
+  logic [$clog2(BANK_DEPTH)-1:0] c_result_waddr [0:BANK_NUM-1];
+  logic [31:0] c_result_wdata [0:BANK_NUM-1];
+  logic [BANK_NUM-1:0] c_spm_wen;
+  logic [$clog2(BANK_DEPTH)-1:0] c_spm_waddr [0:BANK_NUM-1];
+  logic [31:0] c_spm_wdata [0:BANK_NUM-1];
+  logic acc_req_valid, acc_req_ready, acc_req_we, acc_mode;
+  logic acc_adapter_busy, acc_fifo_full;
+  logic c_spm_busy;
+  logic [BANK_NUM-1:0] acc_wen, acc_ren;
+  logic [$clog2(BANK_DEPTH)-1:0] acc_req_addr [0:BANK_NUM-1];
+  logic [31:0] acc_req_wdata [0:BANK_NUM-1];
 
-  assign c_adapter_valid = c_dma_valid && !systolic_controller_busy;
-  assign c_dma_ready = c_adapter_ready && !systolic_controller_busy;
+  // ACC requests outlive array execution. Keep C-SPM DMA blocked until
+  // both the scheduler and the queued/active ACC operations release it.
+  assign c_spm_busy = systolic_controller_busy || acc_adapter_busy;
+  assign c_adapter_valid = c_dma_valid && !c_spm_busy;
+  assign c_dma_ready = c_adapter_ready && !c_spm_busy;
 
   spm_adapter #(
-    .BANK_NUM(8), .BANK_DEPTH(SPM_DEPTH), .DATA_WIDTH(32)
+    .DATA_WIDTH(32), .DMA_DATA_WIDTH(64)
   ) c_spm_adapter_i (
     .clk(clk_i), .rst_n(rst_ni),
+    .spm_row_shift(dma_spm_row_shift),
     .spm_req_valid(c_adapter_valid), .spm_req_addr(c_dma_addr),
     .spm_req_we(c_dma_we), .spm_req_wdata(c_dma_wdata),
     .spm_req_ready(c_adapter_ready),
     .spm_rsp_ready(c_dma_rsp_ready), .spm_rsp_valid(c_dma_rsp_valid),
     .spm_rsp_rdata(c_dma_rsp_rdata),
-    .wen(c_dma_wen), .waddr(c_dma_waddr), .wdata(c_dma_bank_wdata),
-    .ren(c_dma_ren), .raddr(c_dma_raddr), .rdata(c_spm_rdata)
+    .bank_wen(c_dma_wen), .row_waddr(c_dma_waddr), .wdata(c_dma_bank_wdata),
+    .bank_ren(c_dma_ren), .bank_raddr(c_dma_raddr), .rdata(c_spm_rdata)
+  );
+
+  // Accumulating writes are buffered and execute without a response. The
+  // response channel retains the adapter's read/overwrite protocol.
+  acc_adapter #(.DATA_WIDTH(32)) acc_adapter_i (
+    .clk(clk_i), .rst_n(rst_ni),
+    .acc_req_valid(acc_req_valid), .acc_req_ready(acc_req_ready),
+    .acc_busy_o(acc_adapter_busy), .acc_fifo_full(acc_fifo_full),
+    .acc_req_addr(acc_req_addr), .acc_mode(acc_mode),
+    .acc_req_we(acc_req_we), .acc_wen(acc_wen), .acc_ren(acc_ren),
+    .acc_req_wdata(acc_req_wdata),
+    // Controller submits writes only. Acknowledge each adapter completion;
+    // WAIT and C-SPM DMA protection observe acc_busy_o until writes drain.
+    .acc_rsp_ready(1'b1), .acc_rsp_valid(), .acc_rsp_rdata(),
+    .wen(c_result_wen), .waddr(c_result_waddr), .wdata(c_result_wdata),
+    .ren(c_acc_ren), .raddr(c_acc_raddr), .rdata(c_spm_rdata)
   );
 
   always_comb begin
     c_spm_wen   = c_dma_wen;
     c_spm_waddr = c_dma_waddr;
-    for (int i = 0; i < 8; i++)
+    for (int i = 0; i < BANK_NUM; i++)
       c_spm_wdata[i] = c_dma_bank_wdata[i];
 
     if (|c_result_wen) begin
       c_spm_wen   = c_result_wen;
-      c_spm_waddr = c_result_waddr;
-      for (int i = 0; i < 8; i++)
+      for (int i = 0; i < BANK_NUM; i++) begin
+        c_spm_waddr[i] = c_result_waddr[i];
         c_spm_wdata[i] = c_result_wdata[i];
+      end
     end
   end
 
-  scratchpad #(.BANK_NUM(8), .BANK_DEPTH(SPM_DEPTH), .DATA_WIDTH(32)) c_spm_i (
+  // Reuse the existing controller-priority read mux for ACC read-modify-write.
+  // DMA access is guarded by scheduler and ACC busy above.
+  always_comb begin
+    c_spm_ren   = c_dma_ren;
+    c_spm_raddr = c_dma_raddr;
+    if (|c_acc_ren) begin
+      c_spm_ren   = c_acc_ren;
+      c_spm_raddr = c_acc_raddr;
+    end
+  end
+
+  // SRAM宏版保持相同端口和周期语义；默认仍可选择原寄存器模型。
+`ifdef NPU_SPM_SRAM
+  scratchpad_sram_tsmc28
+`else
+  scratchpad
+`endif
+  #(.DATA_WIDTH(32)) c_spm_i (
     .clk(clk_i), .rst_n(rst_ni),
-    .wen(c_spm_wen), .waddr(c_spm_waddr), .wdata(c_spm_wdata),
-    .ren(c_dma_ren), .raddr(c_dma_raddr), .rdata(c_spm_rdata)
+    .bank_wen(c_spm_wen), .row_waddr(c_spm_waddr), .wdata(c_spm_wdata),
+    .bank_ren(c_spm_ren), .row_raddr(c_spm_raddr), .rdata(c_spm_rdata)
   );
 
   accelerator_ctl accelerator_ctl_i (
@@ -446,23 +527,27 @@ module cv32e40x_verilator_top (
     .npu_rsp_error_i  (npu_rsp_error)
   );
 
-  logic array_en, array_clear;
+  logic array_en, array_clear, array_weight_shift;
   dataflow_e array_dataflow;
-  prop_mode_e array_prop_mode;
-  logic [7:0] array_a_valid, array_b_valid, array_c_valid;
-  logic signed [7:0]  array_row_input [0:7];
-  logic signed [31:0] array_b_input [0:7];
-  logic signed [31:0] array_d_input [0:7];
-  logic signed [31:0] array_result_data [0:7];
-  logic [7:0] array_result_valid;
-  logic [7:0] array_result_fire;
-  logic result_writer_start;
-  logic [$clog2(SPM_DEPTH)-1:0] result_writer_base;
+  prop_mode_e controller_prop_mode;
+  prop_mode_e [BANK_NUM-1:0] array_prop_mode;
+  logic [BANK_NUM-1:0] array_a_valid, array_b_valid, array_c_valid;
+  logic signed [7:0]  array_row_input [0:BANK_NUM-1];
+  logic signed [31:0] array_b_input [0:BANK_NUM-1];
+  logic signed [31:0] array_d_input [0:BANK_NUM-1];
+  logic signed [31:0] array_result_data [0:BANK_NUM-1];
+  logic [BANK_NUM-1:0] array_result_valid;
 
-  systolic_controller #(
-    .ARRAY_DIM (8),
-    .SPM_DEPTH (SPM_DEPTH)
-  ) systolic_controller_i (
+  // Scalar controller mode fans out to every column; no propagation policy
+  // or timing is implemented in the top.
+  for (genvar column = 0; column < BANK_NUM; column++) begin : gen_prop_mode
+    assign array_prop_mode[column] = controller_prop_mode;
+  end
+
+  systolic_scheduler #(
+    .ARRAY_DIM (BANK_NUM),
+    .B_BANK_DEPTH(B_SPM_DEPTH)
+  ) systolic_scheduler_i (
     .clk              (clk_i),
     .rst_n            (rst_ni),
     .cmd_valid_i      (npu_cmd_valid),
@@ -475,59 +560,53 @@ module cv32e40x_verilator_top (
     .rsp_data_o       (npu_rsp_data),
     .rsp_error_o      (npu_rsp_error),
     .busy_o           (systolic_controller_busy),
-    .done_o           (),
-    .error_o          (),
-    .a_spm_ren_o      (a_ctrl_ren),
-    .a_spm_raddr_o    (a_ctrl_raddr),
-    .a_spm_rdata_i    (a_spm_rdata),
-    .b_spm_ren_o      (b_ctrl_ren),
-    .b_spm_raddr_o    (b_ctrl_raddr),
-    .b_spm_rdata_i    (b_spm_rdata),
+    .dma_task_o       (dma_task),
+    .dma_task_valid_o (dma_task_valid),
+    .dma_task_ready_i (dma_task_ready),
+    .dma_status_i     (dma_status),
+    .dma_busy_o       (dma_scheduler_busy),
+    .a_bank_ren       (a_ctrl_ren),
+    .a_row_raddr      (a_ctrl_raddr),
+    .a_rdata          (a_spm_rdata),
+    .b_bank_ren       (b_ctrl_ren),
+    .b_row_raddr      (b_ctrl_raddr),
+    .b_rdata          (b_spm_rdata),
+    .acc_req_valid    (acc_req_valid),
+    .acc_req_ready    (acc_req_ready),
+    .acc_busy         (acc_adapter_busy),
+    .acc_fifo_full    (acc_fifo_full),
+    .acc_req_row_addr (acc_req_addr),
+    .acc_req_we       (acc_req_we),
+    .acc_mode         (acc_mode),
+    .acc_req_bank_wen (acc_wen),
+    .acc_bank_ren     (acc_ren),
+    .acc_req_wdata    (acc_req_wdata),
     .array_en_o       (array_en),
     .array_clear_o    (array_clear),
     .array_dataflow_o (array_dataflow),
-    .array_prop_mode_o(array_prop_mode),
+    .array_prop_mode_o(controller_prop_mode),
     .array_a_valid_o  (array_a_valid),
     .array_b_valid_o  (array_b_valid),
     .array_c_valid_o  (array_c_valid),
-    .array_row_input_o(array_row_input),
+    .array_weight_shift_o(array_weight_shift),
+    .array_a_input_o  (array_row_input),
     .array_b_input_o  (array_b_input),
     .array_d_input_o  (array_d_input),
     .array_result_data_i(array_result_data),
-    // PE和deskew寄存器在array_en=0时保持valid。controller只能在阵列
-    // 真正推进的周期消费结果，否则REQ/WAIT停顿会重复累计同一结果。
-    .array_result_valid_i(array_result_fire),
-    .result_base_o    (result_writer_base),
-    .result_start_o   (result_writer_start)
+    // The controller owns acceptance/backpressure. Pass raw valid directly;
+    // deriving it from array_en here can hide pending results during a stall.
+    .array_result_valid_i(array_result_valid)
   );
 
-  systolic_array #(.DIM(8), .INPUT_WIDTH(8), .ACC_WIDTH(32)) systolic_array_i (
+  systolic_array #(.DIM(BANK_NUM), .INPUT_WIDTH(8), .ACC_WIDTH(32)) systolic_array_i (
     .clk(clk_i), .rst_n(rst_ni), .en(array_en), .clear(array_clear),
+    .weight_shift(array_weight_shift),
     .a_valid(array_a_valid), .b_valid(array_b_valid),
-    .c_valid(array_c_valid), .row_input(array_row_input),
-    .col_input(array_b_input), .d_input(array_d_input),
+    .c_valid(array_c_valid), .a_input(array_row_input),
+    .b_input(array_b_input), .d_input(array_d_input),
     .prop_mode(array_prop_mode), .dataflow(array_dataflow),
     .result_data(array_result_data), .result_valid(array_result_valid)
   );
-
-  // systolic_array已经在内部完成输出deskew，因此这里不再例化旧的
-  // c_spm_result_writer。对齐后的结果只在阵列实际推进时消费一次：同一
-  // 个fire既驱动controller校验和，也作为对应C_SPM bank的写使能。
-  // 这里只保留结果起始row和逐行递增计数。
-  assign array_result_fire = array_result_valid & {8{array_en}};
-  assign c_result_wen = array_result_fire;
-  for (genvar result_bank = 0; result_bank < 8; result_bank++) begin : gen_c_result_data
-    assign c_result_wdata[result_bank] = array_result_data[result_bank];
-  end
-
-  always_ff @(posedge clk_i or negedge rst_ni) begin
-    if (!rst_ni)
-      c_result_waddr <= '0;
-    else if (result_writer_start)
-      c_result_waddr <= result_writer_base;
-    else if (|c_result_wen)
-      c_result_waddr <= c_result_waddr + 1'b1;
-  end
 
   // Passive event taps for the software-controlled performance monitor.
   always_ff @(posedge clk_i or negedge rst_ni) begin
@@ -541,7 +620,7 @@ module cv32e40x_verilator_top (
     end
   end
 
-  npu_perf_counter perf_counter_i (
+  npu_perf_counter #(.DMA_DATA_WIDTH(64)) perf_counter_i (
     .clk(clk_i), .rst_n(rst_ni), .s_axi4_lite_if(perf_cfg_axi_if.slave),
     .npu_controller_busy_i(systolic_controller_busy), .array_en_i(array_en),
     .npu_cmd_fire_i(npu_cmd_valid && npu_cmd_ready),

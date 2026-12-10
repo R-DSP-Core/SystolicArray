@@ -2,6 +2,7 @@
 // Passive NPU performance monitor with an AXI4-Lite register bank.
 module npu_perf_counter #(
     parameter int unsigned AXI_DATA_WIDTH = 32,
+    parameter int unsigned DMA_DATA_WIDTH = 32,
     parameter int unsigned CNT_WIDTH = 64
 ) (
     input logic clk, input logic rst_n,
@@ -15,7 +16,7 @@ module npu_perf_counter #(
     input logic dma_rlast_i, input logic [1:0] dma_rresp_i,
     input logic dma_awvalid_i, input logic dma_awready_i,
     input logic dma_wvalid_i, input logic dma_wready_i,
-    input logic [AXI_DATA_WIDTH/8-1:0] dma_wstrb_i,
+    input logic [DMA_DATA_WIDTH/8-1:0] dma_wstrb_i,
     input logic dma_wlast_i, input logic dma_bvalid_i,
     input logic dma_bready_i, input logic [1:0] dma_bresp_i,
     input logic spm_req_valid_i, input logic spm_req_ready_i,
@@ -23,7 +24,7 @@ module npu_perf_counter #(
     input logic spm_rsp_ready_i, input logic c_result_write_i
 );
     localparam int unsigned NUM_COUNTERS = 19;
-    localparam int unsigned STRB_WIDTH = AXI_DATA_WIDTH / 8;
+    localparam int unsigned STRB_WIDTH = DMA_DATA_WIDTH / 8;
     localparam logic [7:0] PERF_CTRL=8'h00, PERF_STATUS=8'h04;
     localparam logic [7:0] PERF_TASK_CYCLES=8'h08, PERF_CTRL_CYCLES=8'h10;
     localparam logic [7:0] PERF_ARRAY_CYCLES=8'h18, PERF_DMA_CYCLES=8'h20;
@@ -79,7 +80,7 @@ module npu_perf_counter #(
     assign b_fire=dma_bvalid_i&&dma_bready_i;
     always_comb begin
         read_beat_bytes='0;
-        if (dma_arsize_i <= 3'($clog2(AXI_DATA_WIDTH/8)))
+        if (dma_arsize_i <= 3'($clog2(DMA_DATA_WIDTH/8)))
             read_beat_bytes=CNT_WIDTH'(1)<<dma_arsize_i;
         write_beat_bytes=strb_count(dma_wstrb_i);
     end

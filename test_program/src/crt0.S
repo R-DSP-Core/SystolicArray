@@ -22,7 +22,9 @@ _start:
   call tb_perf_start
   call main
   mv s0, a0
+#ifndef TB_QUIET_PERF
   call tb_perf_stop
+#endif
   mv a0, s0
   call tb_exit
 

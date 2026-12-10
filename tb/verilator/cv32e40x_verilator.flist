@@ -48,15 +48,18 @@ rtl/cv32e40x_wpt.sv
 rtl/cpu_data_router.sv
 rtl/npu_mmio_router.sv
 rtl/obi_to_axi4_lite.sv
-rtl/dma.sv
+rtl/dma_2d.sv
 rtl/npu_perf_counter.sv
 rtl/spm_write_router.sv
 rtl/spm_adapter.sv
+rtl/acc_adapter.sv
 rtl/scratchpad.sv
 rtl/pe.sv
 rtl/systolic_array.sv
-rtl/systolic_controller.sv
+rtl/sync_fifo.sv
+rtl/systolic_scheduler.sv
 rtl/accelerator_ctl.sv
 
 bhv/cv32e40x_sim_clock_gate.sv
 tb/verilator/cv32e40x_verilator_top.sv
+tb/verilator/npu_v5_protocol_checks.sv
