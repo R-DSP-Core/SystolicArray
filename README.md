@@ -3,50 +3,29 @@
 An NPU-like 8x8 systolic-array subsystem integrated with the OpenHW Group
 CV32E40X RISC-V core.
 
-## Contents
+## Clone and run
 
-- `rtl/`: systolic array, processing element, scratchpads, DMA, arbitration,
-  scheduler, XIF command frontend, and the CV32E40X interface/package changes
-  required by the integration.
-- `tb/verilator/`: Verilator wrapper, C++ simulation driver, file list, and
-  build recipes.
-- `test_program/`: bare-metal RV32 programs, including the end-to-end NPU test.
-- `docs/`: Chinese build, simulation, and waveform-debugging guides, software notes and PPA summary.
-
-## CV32E40X dependency
-
-This repository contains the NPU-related RTL and verification additions, not a
-complete copy of the upstream CPU. It is based on CV32E40X commit `d952cd63`:
-
-<https://github.com/openhwgroup/cv32e40x/tree/d952cd63>
-
-Clone the two repositories into sibling directories and apply the integration files.
-The overlay includes the CPU ID and WB stages, OBI interface and CPU package
-used by the NPU extension.
+The repository includes the CV32E40X CPU RTL (based on upstream revision
+`d952cd63`), NPU RTL, simulation clock gate, Verilator testbench and bare-metal
+software. On Linux, install Verilator 5, GNU Make, a compatible C++ compiler,
+Python 3 and either a bare-metal RISC-V GCC/binutils toolchain with RV32IM
+support or Clang, LLD and LLVM tools with RISC-V support.
 
 ```sh
 git clone https://github.com/R-DSP-Core/SystolicArray.git
-git clone https://github.com/openhwgroup/cv32e40x.git
-cd cv32e40x
-git checkout d952cd63bc1b4eb58cd893c28ef8283c781e345e
-cp -a ../SystolicArray/{rtl,tb,test_program,tools,synthesis,docs} .
-```
-
-The copy command uses Bash brace expansion.
-
-## Simulation
-
-With Verilator, Make, Python 3 and a bare-metal RV32 toolchain (or Clang/LLVM
-with RISC-V support), run the current end-to-end benchmark from the integrated tree:
-
-```sh
+cd SystolicArray
 make -C tb/verilator run-program PROGRAM=lenet5
 ```
 
+The command builds both the simulator and firmware, runs inference, compares
+the CPU and accelerated results, and validates 14 tensors. Look for
+`FINAL RESULT: LeNet-5 PASS` and `[TENSOR VALIDATION] PASS`. Open
+`build/observations/lenet5.html` for the execution trace.
+
+Run `make -C tb/verilator run-all-programs` to also exercise hello, arithmetic,
+memory and matmul. The legacy MMIO firmware targets a previous DMA interface.
 See [the LeNet-5 software notes](docs/lenet5_software_implementation.md)
-for tensor shapes, DMA layout and WS/OS scheduling. The current design uses
-`rtl/systolic_scheduler.sv` and XIF DMA commands. Earlier MMIO examples and
-controller documentation describe the historical design.
+for the current XIF DMA layout and WS/OS scheduling.
 
 ## Synthesis and PPA
 

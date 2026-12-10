@@ -105,8 +105,8 @@ profile-lenet: build
 
 
 .PHONY: fifo-regression xif-regression scheduler-regression dma-scheduler-regression all help build run trace program run-program trace-program \
-	run-all-programs list-programs npu-regression npu-random-regression clean \
-	lint lint-npu-modules acc-regression acc-fifo-regression spm-regression pe-regression controller-regression transpose-regression v3-dma-program npu-v3-dma
+	run-all-programs list-programs clean \
+	lint lint-npu-modules acc-regression acc-fifo-regression spm-regression pe-regression
 
 all: run
 
@@ -122,8 +122,6 @@ help:
 	@echo "  run-program PROGRAM=name    Build and run one bare-metal C program"
 	@echo "  trace-program PROGRAM=name  Run one C program and write a VCD"
 	@echo "  run-all-programs            Build and run all C programs"
-	@echo "  npu-regression              Run V5 OS/WS submit/WAIT/ACC regression"
-	@echo "  npu-random-regression       Run V5 firmware with random OBI timing seeds"
 	@echo "  lint                        Check the complete RTL integration"
 	@echo "  lint-npu-modules            Check NPU modules independently; keep all logs"
 	@echo "  acc-regression              Simulate acc_adapter with the real scratchpad"
@@ -137,10 +135,6 @@ help:
 	@echo "  scheduler-regression        Check V5 queues, WAIT and real ACC/C-SPM"
 	@echo "  dma-scheduler-regression    Check XIF DMA queues, completion and errors with real DMA"
 	@echo "  fifo-regression             Check reusable FIFO boundaries, ordering and reset"
-	@echo "  controller-regression       Check command completion and ACC backpressure"
-	@echo "  transpose-regression        Check shifted A memory reads and input reordering"
-	@echo "  v3-dma-program              Build V3 DMA/layout checks without NPU instructions"
-	@echo "  npu-v3-dma                  Run V3 DMA/layout checks on the integrated RTL"
 	@echo "  list-programs               List available C programs"
 	@echo "  clean                       Remove generated files"
 	@echo "  CPU simulation targets export build/observations/<program>.html automatically"
@@ -157,7 +151,7 @@ lint:
 lint-npu-modules:
 	@mkdir -p $(V3_CHECK_DIR)/logs
 	@set -eu; cd $(ROOT_DIR); result=0; \
-	for module in scratchpad acc_adapter spm_adapter systolic_array systolic_controller systolic_scheduler; do \
+	for module in scratchpad acc_adapter spm_adapter systolic_array systolic_scheduler; do \
 		extra=""; test "$$module" != systolic_array || extra="rtl/pe.sv"; \
 		test "$$module" != systolic_scheduler || extra="rtl/sync_fifo.sv"; \
 		if $(VERILATOR) --lint-only -Wno-fatal --top-module $$module \
@@ -226,37 +220,6 @@ pe-regression:
 		else cat $(V3_CHECK_DIR)/logs/pe_$$case_name.run.log; result=1; fi; \
 	done; exit $$result
 
-controller-regression:
-	mkdir -p $(V3_CHECK_DIR)/controller_obj $(V3_CHECK_DIR)/logs
-	cd $(ROOT_DIR) && $(VERILATOR) --binary --timing --assert -j $(JOBS) \
-		-Wno-fatal --top-module systolic_controller_tb --Mdir $(V3_CHECK_DIR)/controller_obj \
-		rtl/include/cv32e40x_pkg.sv rtl/systolic_controller.sv \
-		tb/verilator/systolic_controller_tb.sv >$(V3_CHECK_DIR)/logs/controller_tb.build.log 2>&1 \
-		|| { cat $(V3_CHECK_DIR)/logs/controller_tb.build.log; exit 1; }
-	@result=0; for case_name in drain backpressure repeat layout acc_addresses; do \
-		if (ulimit -c 0; $(V3_CHECK_DIR)/controller_obj/Vsystolic_controller_tb +test=$$case_name) \
-			>$(V3_CHECK_DIR)/logs/controller_$$case_name.run.log 2>&1; then \
-			cat $(V3_CHECK_DIR)/logs/controller_$$case_name.run.log; \
-		else \
-			cat $(V3_CHECK_DIR)/logs/controller_$$case_name.run.log; result=1; \
-		fi; \
-	done; exit $$result
-
-transpose-regression:
-	mkdir -p $(V3_CHECK_DIR)/transpose_obj $(V3_CHECK_DIR)/logs
-	cd $(ROOT_DIR) && $(VERILATOR) --binary --timing --assert -j $(JOBS) \
-		-Wno-fatal --top-module systolic_transpose_tb --Mdir $(V3_CHECK_DIR)/transpose_obj \
-		rtl/include/cv32e40x_pkg.sv rtl/spm_adapter.sv rtl/scratchpad.sv \
-		rtl/systolic_controller.sv tb/verilator/systolic_transpose_tb.sv \
-		>$(V3_CHECK_DIR)/logs/transpose.build.log 2>&1 \
-		|| { cat $(V3_CHECK_DIR)/logs/transpose.build.log; exit 1; }
-	@result=0; for case_name in rect wrap full last; do \
-		if (ulimit -c 0; $(V3_CHECK_DIR)/transpose_obj/Vsystolic_transpose_tb +test=$$case_name) \
-			>$(V3_CHECK_DIR)/logs/transpose_$$case_name.run.log 2>&1; then \
-			cat $(V3_CHECK_DIR)/logs/transpose_$$case_name.run.log; \
-		else cat $(V3_CHECK_DIR)/logs/transpose_$$case_name.run.log; result=1; fi; \
-	done; exit $$result
-
 spm-regression:
 	@mkdir -p $(V3_CHECK_DIR)/logs
 	@set -eu; cd $(ROOT_DIR); result=0; \
@@ -285,18 +248,6 @@ program:
 		WORK_DIR=$(PROGRAM_WORK_DIR) BIN_DIR=$(PROGRAM_BIN_DIR) \
 		EXTRA_CPPFLAGS="$(EXTRA_CPPFLAGS) -DLENET_B_SPM_ROWS=$(B_SPM_DEPTH) -DBENCH_B_ROWS=$(B_SPM_DEPTH)" all
 
-# Separate object directories avoid reusing objects with different CPP flags.
-# This target verifies only the V3 data-movement prerequisites, not GEMM.
-v3-dma-program:
-	$(MAKE) -C $(PROGRAM_DIR) PROGRAM=npu_full \
-		WORK_DIR=$(V3_CHECK_DIR)/dma_software BIN_DIR=$(V3_CHECK_DIR)/dma_bin \
-		EXTRA_CPPFLAGS=-DNPU_V3_DMA_ONLY=1 all
-
-npu-v3-dma: build v3-dma-program
-	cd $(ROOT_DIR) && $(OBSERVE) --program npu_v3_dma \
-		--firmware $(V3_CHECK_DIR)/dma_bin/npu_full.hex --elf $(V3_CHECK_DIR)/dma_software/npu_full.elf -- \
-		+timeout_cycles=$(NPU_REGRESSION_TIMEOUT) $(SIM_ARGS)
-
 check-dma-program:
 	@case " $(LEGACY_MMIO_PROGRAMS) " in \
 		*" $(PROGRAM) "*) echo "$(PROGRAM) still uses legacy MMIO DMA; migrate it to npu_dma_2d.h before running on this top."; exit 2 ;; \
@@ -310,25 +261,6 @@ run-program: check-dma-program build program
 trace-program: VERILATOR_FLAGS += --trace
 trace-program: check-dma-program build program
 	cd $(ROOT_DIR) && $(OBSERVE) --program $(PROGRAM) --firmware $(PROGRAM_HEX) --elf $(PROGRAM_ELF) -- +trace $(PROGRAM_SIM_ARGS) $(SIM_ARGS)
-
-npu-regression: build
-	$(MAKE) program PROGRAM=npu_v5
-	cd $(ROOT_DIR) && $(OBSERVE) --program npu_v5 \
-		--firmware $(PROGRAM_DIR)/bin/npu_v5.hex --elf $(ROOT_DIR)/build/test_program/npu_v5/npu_v5.elf -- \
-		+timeout_cycles=$(NPU_REGRESSION_TIMEOUT)
-
-npu-random-regression: build
-	$(MAKE) program PROGRAM=npu_v5
-	@set -e; \
-	for seed in $(NPU_RANDOM_SEEDS); do \
-		echo "[NPU RANDOM REGRESSION] seed=$$seed"; \
-		$(OBSERVE) --program npu_v5_seed_$$seed \
-			--firmware $(PROGRAM_DIR)/bin/npu_v5.hex --elf $(ROOT_DIR)/build/test_program/npu_v5/npu_v5.elf -- \
-			+mem_seed=$$seed \
-			+mem_max_latency=$(MEM_MAX_LATENCY) \
-			+mem_gnt_stall_pct=$(MEM_GNT_STALL_PCT) \
-			+timeout_cycles=$(NPU_REGRESSION_TIMEOUT); \
-	done
 
 run-all-programs: build
 	@set -e; \
